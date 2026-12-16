@@ -1,0 +1,11 @@
+authority:
+  users:
+    - user: hospital_api@%
+      password: '@PROXY_PASSWORD@'
+      admin: true
+  privilege:
+    type: ALL_PERMITTED
+transaction:
+  defaultType: LOCAL
+props:
+  proxy-frontend-database-protocol-type: MySQL

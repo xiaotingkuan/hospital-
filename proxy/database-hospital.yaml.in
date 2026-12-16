@@ -1,0 +1,46 @@
+databaseName: hospital
+dataSources:
+  ds_0:
+    url: jdbc:mysql://mysql-central:3306/hospital_central?useSSL=false&allowPublicKeyRetrieval=true
+    username: hospital
+    password: '@MYSQL_APP_PASSWORD@'
+  ds_1:
+    url: jdbc:mysql://mysql-east:3306/hospital_east?useSSL=false&allowPublicKeyRetrieval=true
+    username: hospital
+    password: '@MYSQL_APP_PASSWORD@'
+  ds_2:
+    url: jdbc:mysql://mysql-north:3306/hospital_campus3?useSSL=false&allowPublicKeyRetrieval=true
+    username: hospital
+    password: '@MYSQL_APP_PASSWORD@'
+  ds_3:
+    url: jdbc:mysql://mysql-south:3306/hospital_campus4?useSSL=false&allowPublicKeyRetrieval=true
+    username: hospital
+    password: '@MYSQL_APP_PASSWORD@'
+rules:
+- !SHARDING
+  tables:
+    department:
+      actualDataNodes: ds_${0..3}.department
+    doctor:
+      actualDataNodes: ds_${0..3}.doctor
+    schedule:
+      actualDataNodes: ds_${0..3}.schedule
+    appointment:
+      actualDataNodes: ds_${0..3}.appointment
+  bindingTables:
+    - department,doctor,schedule,appointment
+  defaultDatabaseStrategy:
+    standard:
+      shardingColumn: campus_id
+      shardingAlgorithmName: campus_route
+  shardingAlgorithms:
+    campus_route:
+      type: INLINE
+      props:
+        algorithm-expression: 'ds_${campus_id - 1}'
+- !BROADCAST
+  tables:
+    - campus
+- !SINGLE
+  tables:
+    - ds_0.user_account

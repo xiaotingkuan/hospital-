@@ -1,0 +1,614 @@
+import os
+from datetime import date, datetime, time, timedelta, timezone
+from functools import wraps
+from uuid import uuid4
+
+import click
+import pymysql
+from flask import Flask, abort, g, request
+from itsdangerous import BadData, URLSafeTimedSerializer
+from pymysql.cursors import DictCursor
+from werkzeug.exceptions import HTTPException
+from werkzeug.security import check_password_hash, generate_password_hash
+
+
+CAMPUS_TIMEZONE = timezone(timedelta(hours=8))
+CAMPUS_IDS = (1, 2, 3, 4)
+
+
+def create_app():
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+    tokens = URLSafeTimedSerializer(os.environ["APP_SECRET"], salt="hospital-api")
+    enabled_campuses = tuple(
+        int(campus_id)
+        for campus_id in os.getenv("ENABLED_CAMPUS_IDS", ",".join(map(str, CAMPUS_IDS))).split(",")
+    )
+    if not enabled_campuses or not set(enabled_campuses) <= set(CAMPUS_IDS):
+        raise ValueError("ENABLED_CAMPUS_IDS must contain campus IDs from 1 to 4.")
+
+    def database():
+        if "db" not in g:
+            g.db = pymysql.connect(
+                host=os.getenv("PROXY_HOST", "proxy"),
+                port=int(os.getenv("PROXY_PORT", "3307")),
+                user="hospital_api",
+                password=os.environ["PROXY_PASSWORD"],
+                database="hospital",
+                charset="utf8mb4",
+                cursorclass=DictCursor,
+                autocommit=True,
+                connect_timeout=5,
+                read_timeout=10,
+                write_timeout=10,
+            )
+        return g.db
+
+    @app.teardown_appcontext
+    def close_database(_error):
+        db = g.pop("db", None)
+        if db is not None:
+            db.close()
+
+    def execute(sql, *params):
+        with database().cursor() as cursor:
+            cursor.execute(sql, params)
+            return cursor.rowcount
+
+    def rows(sql, *params):
+        with database().cursor() as cursor:
+            cursor.execute(sql, params)
+            return cursor.fetchall()
+
+    def first(sql, *params):
+        with database().cursor() as cursor:
+            cursor.execute(sql, params)
+            return cursor.fetchone()
+
+    def require_row(sql, *params):
+        row = first(sql, *params)
+        if row is None:
+            abort(404, "记录不存在")
+        return row
+
+    def input_body():
+        data = request.get_json()
+        if not isinstance(data, dict):
+            abort(400, "请求体必须是 JSON 对象")
+        return data
+
+    def patch_body(*allowed):
+        data = input_body()
+        if not data or data.keys() - set(allowed):
+            abort(400, "请提供要修改的字段，且只提交此接口支持的字段")
+        return data
+
+    def field(data, key, length, *, minimum=1, strip=True):
+        value = data.get(key)
+        if isinstance(value, str) and strip:
+            value = value.strip()
+        if not isinstance(value, str) or not minimum <= len(value) <= length:
+            abort(400, f"{key} 长度须为 {minimum} 到 {length}")
+        return value
+
+    def utc_date(data, key):
+        try:
+            timestamp = datetime.fromisoformat(field(data, key, 40))
+        except ValueError:
+            abort(400, f"{key} 必须是 ISO 8601 日期时间")
+        if timestamp.tzinfo is None:
+            abort(400, f"{key} 必须包含时区")
+        return timestamp.astimezone(timezone.utc).replace(tzinfo=None, microsecond=0)
+
+    def campus_number(campus_id):
+        if type(campus_id) is not int or campus_id not in CAMPUS_IDS:
+            abort(400, "campus_id 须为 1 至 4")
+        if campus_id not in enabled_campuses:
+            abort(503, "该院区尚未接入当前部署")
+        return campus_id
+
+    def authenticate(*roles):
+        def decorate(endpoint):
+            @wraps(endpoint)
+            def view(*args, **kwargs):
+                scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+                if scheme.lower() != "bearer" or not token:
+                    abort(401, "请先登录")
+                try:
+                    user_id = tokens.loads(token, max_age=12 * 3600)
+                except BadData:
+                    abort(401, "登录凭据无效或已过期")
+                g.user = first(
+                    "SELECT user_id, role, campus_id FROM user_account WHERE user_id=%s AND active=1",
+                    user_id,
+                )
+                if g.user is None:
+                    abort(401, "账号不可用")
+                if g.user["role"] not in roles:
+                    abort(403, "该账号没有此操作权限")
+                return endpoint(*args, **kwargs)
+            return view
+        return decorate
+
+    @app.errorhandler(HTTPException)
+    def http_error(error):
+        return {"error": error.description}, error.code
+
+    @app.errorhandler(pymysql.MySQLError)
+    def sql_error(error):
+        if isinstance(error, pymysql.err.IntegrityError) and error.args[0] == 1062:
+            return {"error": "记录已存在或该预约已提交"}, 409
+        app.logger.error("Database error code: %s", error.args[0] if error.args else "unknown")
+        return {"error": "数据库操作失败，请稍后重试"}, 503
+
+    def insert_account(user_id, username, password, name, role, campus_id):
+        execute(
+            """INSERT INTO user_account (user_id, username, password_hash, display_name, role, campus_id)
+               VALUES (%s,%s,%s,%s,%s,%s)""",
+            user_id, username, generate_password_hash(password), name, role, campus_id,
+        )
+
+    def new_account(data, role, campus_id=None):
+        user_id = uuid4().hex
+        insert_account(
+            user_id, field(data, "username", 40),
+            field(data, "password", 128, minimum=8, strip=False),
+            field(data, "display_name", 80), role, campus_id,
+        )
+        return {"user_id": user_id}, 201
+
+    @app.cli.command("seed-demo")
+    def seed_demo():
+        """Create demo accounts for the four campuses."""
+        password = os.environ["DEMO_PASSWORD"]
+        accounts = [
+            ("30000000000000000000000000000001", "doctor_central", "中心院区演示医生", "doctor", 1),
+            ("30000000000000000000000000000002", "doctor_east", "东院区演示医生", "doctor", 2),
+            ("30000000000000000000000000000003", "admin_central", "中心院区管理员", "campus_admin", 1),
+            ("30000000000000000000000000000004", "admin_east", "东院区管理员", "campus_admin", 2),
+            ("30000000000000000000000000000005", "admin_all", "总管理员", "super_admin", None),
+            ("30000000000000000000000000000006", "doctor_north", "北院区演示医生", "doctor", 3),
+            ("30000000000000000000000000000007", "doctor_south", "南院区演示医生", "doctor", 4),
+            ("30000000000000000000000000000008", "admin_north", "北院区管理员", "campus_admin", 3),
+            ("30000000000000000000000000000009", "admin_south", "南院区管理员", "campus_admin", 4),
+        ]
+        for user_id, username, name, role, campus_id in accounts:
+            if first("SELECT user_id FROM user_account WHERE user_id=%s", user_id) is None:
+                insert_account(user_id, username, password, name, role, campus_id)
+        click.echo("Demo accounts ready.")
+
+    @app.get("/health")
+    def health():
+        first("SELECT user_id FROM user_account LIMIT 1")
+        for campus_id in enabled_campuses:
+            first("SELECT department_id FROM department WHERE campus_id=%s LIMIT 1", campus_id)
+        return {"status": "ok"}
+
+    @app.post("/auth/register")
+    def register():
+        return new_account(input_body(), "patient")
+
+    @app.post("/auth/login")
+    def login():
+        data = input_body()
+        user = first(
+            """SELECT user_id, password_hash, display_name, role, campus_id
+               FROM user_account WHERE username=%s AND active=1""",
+            field(data, "username", 40),
+        )
+        password = field(data, "password", 128, strip=False)
+        if user is None or not check_password_hash(user.pop("password_hash"), password):
+            abort(401, "用户名或密码不正确")
+        return {"token": tokens.dumps(user["user_id"]), "user": user}
+
+    @app.get("/campuses")
+    def campuses():
+        items = rows("SELECT campus_id, name, address FROM campus ORDER BY campus_id")
+        return {"items": [item for item in items if item["campus_id"] in enabled_campuses]}
+
+    @app.get("/campuses/<int:campus_id>/departments")
+    def departments(campus_id):
+        return {"items": rows(
+            "SELECT department_id, name FROM department WHERE campus_id=%s ORDER BY name",
+            campus_number(campus_id),
+        )}
+
+    @app.get("/campuses/<int:campus_id>/schedules")
+    def public_schedules(campus_id):
+        department_id = request.args.get("department_id", "")
+        selected_date = request.args.get("date")
+        date_condition = ""
+        dates = ()
+        if selected_date is not None:
+            try:
+                day = date.fromisoformat(selected_date)
+                if day.isoformat() != selected_date:
+                    raise ValueError
+                midnight = datetime.combine(day, time.min, CAMPUS_TIMEZONE)
+                dates = tuple(
+                    value.astimezone(timezone.utc).replace(tzinfo=None)
+                    for value in (midnight, midnight + timedelta(days=1))
+                )
+            except (ValueError, OverflowError):
+                abort(400, "date 须为 YYYY-MM-DD 格式的有效日期")
+            date_condition = "AND s.starts_at >= %s AND s.starts_at < %s"
+        return {"items": rows(
+            f"""SELECT s.campus_id, s.schedule_id, s.doctor_id, d.name AS doctor_name,
+                      d.department_id, s.starts_at, s.ends_at, s.remaining
+               FROM schedule s JOIN doctor d
+                 ON d.campus_id=s.campus_id AND d.doctor_id=s.doctor_id
+               WHERE s.campus_id=%s AND s.state='open' AND s.starts_at>UTC_TIMESTAMP()
+                 AND (%s='' OR d.department_id=%s)
+                 {date_condition}
+               ORDER BY s.starts_at, s.schedule_id""",
+            campus_number(campus_id), department_id, department_id, *dates,
+        )}
+
+    @app.post("/admin/accounts")
+    @authenticate("super_admin")
+    def create_staff():
+        data = input_body()
+        role = data.get("role")
+        if role not in ("doctor", "campus_admin"):
+            abort(400, "仅可开通医生或院区管理员账号")
+        return new_account(data, role, campus_number(data.get("campus_id")))
+
+    @app.get("/admin/statistics")
+    @authenticate("super_admin")
+    def statistics():
+        counts = rows("SELECT campus_id, status, COUNT(*) AS total FROM appointment GROUP BY campus_id, status")
+        return {"items": counts}
+
+    @app.post("/admin/departments")
+    @authenticate("campus_admin")
+    def create_department():
+        department_id = uuid4().hex
+        execute(
+            "INSERT INTO department (campus_id, department_id, name) VALUES (%s,%s,%s)",
+            g.user["campus_id"], department_id, field(input_body(), "name", 80),
+        )
+        return {"department_id": department_id}, 201
+
+    @app.patch("/admin/departments/<department_id>")
+    @authenticate("campus_admin")
+    def edit_department(department_id):
+        campus_id = g.user["campus_id"]
+        name = field(patch_body("name"), "name", 80)
+        require_row(
+            "SELECT department_id FROM department WHERE campus_id=%s AND department_id=%s",
+            campus_id, department_id,
+        )
+        execute(
+            "UPDATE department SET name=%s WHERE campus_id=%s AND department_id=%s",
+            name, campus_id, department_id,
+        )
+        return {"department_id": department_id, "name": name}
+
+    @app.post("/admin/doctors")
+    @authenticate("campus_admin")
+    def create_doctor():
+        data = input_body()
+        campus_id = g.user["campus_id"]
+        doctor_id = uuid4().hex
+        user_id = field(data, "user_id", 32)
+        department_id = field(data, "department_id", 32)
+        user = require_row(
+            """SELECT display_name FROM user_account
+               WHERE user_id=%s AND role='doctor' AND campus_id=%s AND active=1""",
+            user_id, campus_id,
+        )
+        require_row(
+            "SELECT department_id FROM department WHERE campus_id=%s AND department_id=%s",
+            campus_id, department_id,
+        )
+        execute(
+            """INSERT INTO doctor (campus_id, doctor_id, department_id, user_id, name, title)
+               VALUES (%s,%s,%s,%s,%s,%s)""",
+            campus_id, doctor_id, department_id, user_id, user["display_name"], field(data, "title", 50),
+        )
+        return {"doctor_id": doctor_id}, 201
+
+    @app.patch("/admin/doctors/<doctor_id>")
+    @authenticate("campus_admin")
+    def edit_doctor(doctor_id):
+        campus_id = g.user["campus_id"]
+        data = patch_body("department_id", "name", "title")
+        require_row(
+            "SELECT doctor_id FROM doctor WHERE campus_id=%s AND doctor_id=%s",
+            campus_id, doctor_id,
+        )
+        lengths = {"department_id": 32, "name": 80, "title": 50}
+        changes = {key: field(data, key, limit) for key, limit in lengths.items() if key in data}
+        if "department_id" in changes:
+            require_row(
+                "SELECT department_id FROM department WHERE campus_id=%s AND department_id=%s",
+                campus_id, changes["department_id"],
+            )
+        columns = ", ".join(f"{key}=%s" for key in changes)
+        execute(
+            f"UPDATE doctor SET {columns} WHERE campus_id=%s AND doctor_id=%s",
+            *changes.values(), campus_id, doctor_id,
+        )
+        return {"doctor_id": doctor_id, **changes}
+
+    @app.get("/admin/doctors")
+    @authenticate("campus_admin")
+    def admin_doctors():
+        return {"items": rows(
+            "SELECT doctor_id, department_id, name, title FROM doctor WHERE campus_id=%s ORDER BY name",
+            g.user["campus_id"],
+        )}
+
+    @app.get("/admin/schedules")
+    @authenticate("campus_admin")
+    def admin_schedules():
+        return {"items": rows(
+            "SELECT * FROM schedule WHERE campus_id=%s ORDER BY starts_at, schedule_id",
+            g.user["campus_id"],
+        )}
+
+    def validate_schedule_times(starts_at, ends_at):
+        if starts_at <= datetime.now(timezone.utc).replace(tzinfo=None) or ends_at <= starts_at:
+            abort(400, "排班须从未来开始，且结束时间晚于开诊时间")
+
+    def schedule_capacity(data):
+        capacity = data.get("capacity")
+        if type(capacity) is not int or not 1 <= capacity <= 1000:
+            abort(400, "号源数量须为 1 到 1000 的整数")
+        return capacity
+
+    def lock_doctor(campus_id, doctor_id):
+        require_row(
+            "SELECT doctor_id FROM doctor WHERE campus_id=%s AND doctor_id=%s FOR UPDATE",
+            campus_id, doctor_id,
+        )
+
+    def check_schedule_overlap(campus_id, doctor_id, starts_at, ends_at, exclude=""):
+        if first(
+            """SELECT schedule_id FROM schedule
+               WHERE campus_id=%s AND doctor_id=%s AND starts_at<%s AND ends_at>%s
+                 AND schedule_id<>%s
+               LIMIT 1 FOR UPDATE""",
+            campus_id, doctor_id, ends_at, starts_at, exclude,
+        ):
+            abort(409, "医生已有重叠排班")
+
+    @app.post("/admin/schedules")
+    @authenticate("campus_admin")
+    def create_schedule():
+        data = input_body()
+        campus_id = g.user["campus_id"]
+        doctor_id = field(data, "doctor_id", 32)
+        starts_at = utc_date(data, "starts_at")
+        ends_at = utc_date(data, "ends_at")
+        validate_schedule_times(starts_at, ends_at)
+        capacity = schedule_capacity(data)
+        schedule_id = uuid4().hex
+        db = database()
+        db.begin()
+        try:
+            lock_doctor(campus_id, doctor_id)
+            check_schedule_overlap(campus_id, doctor_id, starts_at, ends_at)
+            execute(
+                """INSERT INTO schedule (campus_id, schedule_id, doctor_id, starts_at, ends_at, capacity, remaining)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                campus_id, schedule_id, doctor_id, starts_at, ends_at, capacity, capacity,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        return {"schedule_id": schedule_id}, 201
+
+    def set_schedule_state(schedule_id, state):
+        if state not in ("open", "closed"):
+            abort(400, "state 须为 open 或 closed")
+        changed = execute(
+            """UPDATE schedule SET state=%s WHERE campus_id=%s AND schedule_id=%s
+               AND ((%s='open' AND state='draft' AND starts_at>UTC_TIMESTAMP())
+                    OR (%s='closed' AND state='open'))""",
+            state, g.user["campus_id"], schedule_id, state, state,
+        )
+        if changed != 1:
+            abort(409, "当前院区没有可执行该操作的排班")
+        return {"state": state}
+
+    @app.patch("/admin/schedules/<schedule_id>")
+    @authenticate("campus_admin")
+    def edit_schedule(schedule_id):
+        data = patch_body("state", "starts_at", "ends_at", "capacity")
+        if "state" in data:
+            if len(data) != 1:
+                abort(400, "请单独提交发布或停号操作")
+            return set_schedule_state(schedule_id, data["state"])
+        campus_id = g.user["campus_id"]
+        change_time = "starts_at" in data or "ends_at" in data
+        db = database()
+        db.begin()
+        try:
+            if change_time:
+                original = require_row(
+                    "SELECT doctor_id FROM schedule WHERE campus_id=%s AND schedule_id=%s",
+                    campus_id, schedule_id,
+                )
+                lock_doctor(campus_id, original["doctor_id"])
+            schedule = require_row(
+                """SELECT doctor_id, starts_at, ends_at, state, capacity, remaining
+                   FROM schedule WHERE campus_id=%s AND schedule_id=%s FOR UPDATE""",
+                campus_id, schedule_id,
+            )
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            if schedule["state"] == "closed" or schedule["starts_at"] <= now:
+                abort(409, "已停号或已开诊的排班无法修改")
+            starts_at = utc_date(data, "starts_at") if "starts_at" in data else schedule["starts_at"]
+            ends_at = utc_date(data, "ends_at") if "ends_at" in data else schedule["ends_at"]
+            if change_time:
+                if schedule["state"] != "draft":
+                    abort(409, "已发布的排班无法修改就诊时间")
+                validate_schedule_times(starts_at, ends_at)
+                check_schedule_overlap(campus_id, schedule["doctor_id"], starts_at, ends_at, schedule_id)
+            capacity = schedule_capacity(data) if "capacity" in data else schedule["capacity"]
+            booked = schedule["capacity"] - schedule["remaining"]
+            if capacity < booked:
+                abort(409, "总号源不能少于已占用的号源")
+            remaining = capacity - booked
+            execute(
+                """UPDATE schedule SET starts_at=%s, ends_at=%s, capacity=%s, remaining=%s
+                   WHERE campus_id=%s AND schedule_id=%s""",
+                starts_at, ends_at, capacity, remaining, campus_id, schedule_id,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        return {
+            "schedule_id": schedule_id, "starts_at": starts_at, "ends_at": ends_at,
+            "capacity": capacity, "remaining": remaining,
+        }
+
+    @app.get("/admin/appointments")
+    @authenticate("campus_admin")
+    def admin_appointments():
+        return {"items": rows(
+            """SELECT campus_id, appointment_id, schedule_id, patient_id, status, created_at
+               FROM appointment WHERE campus_id=%s ORDER BY created_at DESC, appointment_id""",
+            g.user["campus_id"],
+        )}
+
+    @app.get("/patient/appointments")
+    @authenticate("patient")
+    def patient_appointments():
+        return {"items": rows(
+            """SELECT campus_id, appointment_id, schedule_id, status, created_at, cancelled_at
+               FROM appointment WHERE patient_id=%s ORDER BY created_at DESC, appointment_id""",
+            g.user["user_id"],
+        )}
+
+    @app.post("/patient/appointments")
+    @authenticate("patient")
+    def book():
+        data = input_body()
+        campus_id = campus_number(data.get("campus_id"))
+        schedule_id = field(data, "schedule_id", 32)
+        appointment_id = uuid4().hex
+        db = database()
+        db.begin()
+        try:
+            changed = execute(
+                """UPDATE schedule SET remaining=remaining-1
+                   WHERE campus_id=%s AND schedule_id=%s AND state='open'
+                     AND starts_at>UTC_TIMESTAMP() AND remaining>0""",
+                campus_id, schedule_id,
+            )
+            if changed != 1:
+                abort(409, "排班不可预约或号源已满")
+            execute(
+                """INSERT INTO appointment (campus_id, appointment_id, schedule_id, patient_id, created_at)
+                   VALUES (%s,%s,%s,%s,UTC_TIMESTAMP())""",
+                campus_id, appointment_id, schedule_id, g.user["user_id"],
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        return {"campus_id": campus_id, "appointment_id": appointment_id, "status": "booked"}, 201
+
+    @app.post("/patient/appointments/<int:campus_id>/<appointment_id>/cancel")
+    @authenticate("patient")
+    def cancel(campus_id, appointment_id):
+        campus_number(campus_id)
+        patient_id = g.user["user_id"]
+        appointment = require_row(
+            """SELECT schedule_id FROM appointment
+               WHERE campus_id=%s AND appointment_id=%s AND patient_id=%s""",
+            campus_id, appointment_id, patient_id,
+        )
+        db = database()
+        db.begin()
+        try:
+            schedule_id = appointment["schedule_id"]
+            changed = execute(
+                """UPDATE schedule SET remaining=remaining+1
+                   WHERE campus_id=%s AND schedule_id=%s AND starts_at>UTC_TIMESTAMP() AND remaining<capacity""",
+                campus_id, schedule_id,
+            )
+            if changed != 1:
+                abort(409, "当前排班无法退号")
+            changed = execute(
+                """UPDATE appointment SET status='cancelled', dedup_key=%s, cancelled_at=UTC_TIMESTAMP()
+                   WHERE campus_id=%s AND appointment_id=%s AND patient_id=%s AND status='booked'""",
+                appointment_id, campus_id, appointment_id, patient_id,
+            )
+            if changed != 1:
+                abort(409, "当前挂号状态无法退号")
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        return {"status": "cancelled"}
+
+    def current_doctor():
+        return require_row(
+            "SELECT doctor_id FROM doctor WHERE campus_id=%s AND user_id=%s",
+            g.user["campus_id"], g.user["user_id"],
+        )["doctor_id"]
+
+    @app.get("/doctor/schedules")
+    @authenticate("doctor")
+    def doctor_schedules():
+        return {"items": rows(
+            "SELECT * FROM schedule WHERE campus_id=%s AND doctor_id=%s ORDER BY starts_at, schedule_id",
+            g.user["campus_id"], current_doctor(),
+        )}
+
+    @app.get("/doctor/schedules/<schedule_id>/appointments")
+    @authenticate("doctor")
+    def doctor_appointments(schedule_id):
+        campus_id = g.user["campus_id"]
+        require_row(
+            "SELECT schedule_id FROM schedule WHERE campus_id=%s AND schedule_id=%s AND doctor_id=%s",
+            campus_id, schedule_id, current_doctor(),
+        )
+        items = rows(
+            """SELECT appointment_id, patient_id, status, created_at
+               FROM appointment WHERE campus_id=%s AND schedule_id=%s ORDER BY created_at, appointment_id""",
+            campus_id, schedule_id,
+        )
+        patient_ids = tuple({item["patient_id"] for item in items})
+        if patient_ids:
+            placeholders = ",".join(["%s"] * len(patient_ids))
+            names = {
+                row["user_id"]: row["display_name"]
+                for row in rows(
+                    f"SELECT user_id, display_name FROM user_account WHERE user_id IN ({placeholders})",
+                    *patient_ids,
+                )
+            }
+            for item in items:
+                item["patient_name"] = names.get(item.pop("patient_id"))
+        return {"items": items}
+
+    @app.patch("/doctor/appointments/<appointment_id>")
+    @authenticate("doctor")
+    def visit(appointment_id):
+        state = input_body().get("status")
+        if state not in ("visiting", "completed"):
+            abort(400, "status 须为 visiting 或 completed")
+        old_state = "booked" if state == "visiting" else "visiting"
+        campus_id = g.user["campus_id"]
+        appointment = require_row(
+            "SELECT schedule_id FROM appointment WHERE campus_id=%s AND appointment_id=%s",
+            campus_id, appointment_id,
+        )
+        require_row(
+            "SELECT schedule_id FROM schedule WHERE campus_id=%s AND schedule_id=%s AND doctor_id=%s",
+            campus_id, appointment["schedule_id"], current_doctor(),
+        )
+        if execute(
+            "UPDATE appointment SET status=%s WHERE campus_id=%s AND appointment_id=%s AND status=%s",
+            state, campus_id, appointment_id, old_state,
+        ) != 1:
+            abort(409, "当前挂号状态无法执行该操作")
+        return {"status": state}
+
+    return app

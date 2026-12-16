@@ -1,0 +1,7 @@
+.env
+.env.server
+remote-b.json
+/proxy/conf/
+/proxy/server-conf/
+/hospital-v2-server-release.tar.gz
+__pycache__/

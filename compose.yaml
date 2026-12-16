@@ -1,0 +1,86 @@
+name: hospital-v2
+
+x-mysql: &mysql
+  image: mysql:8.4
+  healthcheck:
+    test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql -h 127.0.0.1 -u hospital -D \"$$MYSQL_DATABASE\" -Nse 'SELECT 1 FROM appointment LIMIT 1'"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+  environment: &mysql-env
+    MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Run prepare.ps1}
+    MYSQL_USER: hospital
+    MYSQL_PASSWORD: ${MYSQL_APP_PASSWORD:?Run prepare.ps1}
+
+services:
+  mysql-central:
+    <<: *mysql
+    environment:
+      <<: *mysql-env
+      MYSQL_DATABASE: hospital_central
+    volumes:
+      - central-data:/var/lib/mysql
+      - ./sql/shared.sql:/docker-entrypoint-initdb.d/01-shared.sql:ro
+      - ./sql/central.sql:/docker-entrypoint-initdb.d/02-central.sql:ro
+  mysql-east:
+    <<: *mysql
+    environment:
+      <<: *mysql-env
+      MYSQL_DATABASE: hospital_east
+    volumes:
+      - east-data:/var/lib/mysql
+      - ./sql/shared.sql:/docker-entrypoint-initdb.d/01-shared.sql:ro
+      - ./sql/east.sql:/docker-entrypoint-initdb.d/02-east.sql:ro
+  mysql-north:
+    <<: *mysql
+    environment:
+      <<: *mysql-env
+      MYSQL_DATABASE: hospital_campus3
+    volumes:
+      - north-data:/var/lib/mysql
+      - ./sql/shared.sql:/docker-entrypoint-initdb.d/01-shared.sql:ro
+      - ./sql/campus3.sql:/docker-entrypoint-initdb.d/02-north.sql:ro
+  mysql-south:
+    <<: *mysql
+    environment:
+      <<: *mysql-env
+      MYSQL_DATABASE: hospital_campus4
+    volumes:
+      - south-data:/var/lib/mysql
+      - ./sql/shared.sql:/docker-entrypoint-initdb.d/01-shared.sql:ro
+      - ./sql/campus4.sql:/docker-entrypoint-initdb.d/02-south.sql:ro
+  proxy:
+    build: ./proxy
+    environment:
+      PORT: 3307
+      JVM_OPTS: -Xms256m -Xmx768m
+    ports:
+      - "127.0.0.1:23307:3307"
+    volumes:
+      - ./proxy/conf:/opt/shardingsphere-proxy/conf:ro
+    depends_on:
+      mysql-central:
+        condition: service_healthy
+      mysql-east:
+        condition: service_healthy
+      mysql-north:
+        condition: service_healthy
+      mysql-south:
+        condition: service_healthy
+  api:
+    build: ./api
+    environment:
+      PROXY_HOST: proxy
+      PROXY_PASSWORD: ${PROXY_PASSWORD:?Run prepare.ps1}
+      APP_SECRET: ${APP_SECRET:?Run prepare.ps1}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:?Run prepare.ps1}
+    ports:
+      - "127.0.0.1:28000:8000"
+    depends_on:
+      - proxy
+
+volumes:
+  central-data:
+  east-data:
+  north-data:
+  south-data:

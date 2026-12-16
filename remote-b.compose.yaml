@@ -1,0 +1,42 @@
+name: hospital-v2-remote
+
+x-mysql: &mysql
+  image: mysql:8.4
+  healthcheck:
+    test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql -h 127.0.0.1 -u hospital -D \"$$MYSQL_DATABASE\" -Nse 'SELECT 1 FROM appointment LIMIT 1'"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+
+services:
+  mysql-east:
+    <<: *mysql
+    environment:
+      MYSQL_DATABASE: hospital_east
+      MYSQL_USER: hospital
+      MYSQL_ROOT_PASSWORD: ${CAMPUS2_ROOT_PASSWORD:?set CAMPUS2_ROOT_PASSWORD}
+      MYSQL_PASSWORD: ${CAMPUS2_APP_PASSWORD:?set CAMPUS2_APP_PASSWORD}
+    ports:
+      - "${DB_BIND_IP:-127.0.0.1}:${CAMPUS2_DB_PORT:-23362}:3306"
+    volumes:
+      - east-data:/var/lib/mysql
+      - ./sql/shared.sql:/docker-entrypoint-initdb.d/01-shared.sql:ro
+      - ./sql/east.sql:/docker-entrypoint-initdb.d/02-east.sql:ro
+
+  mysql-south:
+    <<: *mysql
+    environment:
+      MYSQL_DATABASE: hospital_campus4
+      MYSQL_USER: hospital
+      MYSQL_ROOT_PASSWORD: ${CAMPUS4_ROOT_PASSWORD:?set CAMPUS4_ROOT_PASSWORD}
+      MYSQL_PASSWORD: ${CAMPUS4_APP_PASSWORD:?set CAMPUS4_APP_PASSWORD}
+    ports:
+      - "${DB_BIND_IP:-127.0.0.1}:${CAMPUS4_DB_PORT:-23364}:3306"
+    volumes:
+      - south-data:/var/lib/mysql
+      - ./sql/shared.sql:/docker-entrypoint-initdb.d/01-shared.sql:ro
+      - ./sql/campus4.sql:/docker-entrypoint-initdb.d/02-south.sql:ro
+
+volumes:
+  east-data:
+  south-data:

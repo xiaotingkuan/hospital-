@@ -1,0 +1,65 @@
+name: hospital-v2-server
+
+x-mysql: &mysql
+  image: mysql:8.4
+  restart: unless-stopped
+  command: ["--innodb-buffer-pool-size=64M", "--performance-schema=OFF"]
+  healthcheck:
+    test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql -h 127.0.0.1 -u hospital -D \"$$MYSQL_DATABASE\" -Nse 'SELECT 1 FROM appointment LIMIT 1'"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+  environment: &mysql-env
+    MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Run server-config.py}
+    MYSQL_USER: hospital
+    MYSQL_PASSWORD: ${MYSQL_APP_PASSWORD:?Run server-config.py}
+
+services:
+  mysql-central:
+    <<: *mysql
+    environment:
+      <<: *mysql-env
+      MYSQL_DATABASE: hospital_central
+    volumes:
+      - central-data:/var/lib/mysql
+      - ./sql/shared.sql:/docker-entrypoint-initdb.d/01-shared.sql:ro
+      - ./sql/central.sql:/docker-entrypoint-initdb.d/02-central.sql:ro
+  mysql-north:
+    <<: *mysql
+    environment:
+      <<: *mysql-env
+      MYSQL_DATABASE: hospital_campus3
+    volumes:
+      - north-data:/var/lib/mysql
+      - ./sql/shared.sql:/docker-entrypoint-initdb.d/01-shared.sql:ro
+      - ./sql/campus3.sql:/docker-entrypoint-initdb.d/02-north.sql:ro
+  proxy:
+    build: ./proxy
+    restart: unless-stopped
+    environment:
+      PORT: 3307
+      JVM_OPTS: -Xms128m -Xmx384m -XX:ActiveProcessorCount=2 -XX:MaxDirectMemorySize=128m
+    volumes:
+      - ./proxy/server-conf:/opt/shardingsphere-proxy/conf:ro
+    depends_on:
+      mysql-central:
+        condition: service_healthy
+      mysql-north:
+        condition: service_healthy
+  api:
+    build: ./api
+    restart: unless-stopped
+    environment:
+      PROXY_HOST: proxy
+      PROXY_PASSWORD: ${PROXY_PASSWORD:?Run server-config.py}
+      APP_SECRET: ${APP_SECRET:?Run server-config.py}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:?Run server-config.py}
+      ENABLED_CAMPUS_IDS: ${ENABLED_CAMPUS_IDS:?Run server-config.py}
+    ports:
+      - "127.0.0.1:28000:8000"
+    depends_on:
+      - proxy
+
+volumes:
+  central-data:
+  north-data:
