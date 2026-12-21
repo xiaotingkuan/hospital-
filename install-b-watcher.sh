@@ -3,12 +3,12 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 test -f b-credentials.json
 chmod 600 b-credentials.json
-tailscale status --json >/dev/null
+docker compose -f compose.tunnel.yaml exec -T b-tunnel /usr/sbin/sshd -t -f /etc/ssh/hospital_sshd_config
 project_dir="$(pwd -P)"
 cat >/etc/systemd/system/hospital-connect-b.service <<EOF
 [Unit]
 Description=Connect hospital B database shards
-After=docker.service tailscaled.service
+After=docker.service
 
 [Service]
 Type=oneshot
@@ -23,6 +23,7 @@ Description=Discover hospital B database shards
 [Timer]
 OnBootSec=20s
 OnUnitInactiveSec=30s
+AccuracySec=1s
 Unit=hospital-connect-b.service
 
 [Install]

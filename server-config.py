@@ -13,6 +13,8 @@ SECRET_KEYS = ("MYSQL_ROOT_PASSWORD", "MYSQL_APP_PASSWORD", "PROXY_PASSWORD", "A
 
 
 def private_address(value):
+    if value == "b-tunnel":
+        return value
     address = ipaddress.IPv4Address(value)
     networks = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
     if not any(address in ipaddress.IPv4Network(network) for network in networks):

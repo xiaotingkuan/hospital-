@@ -1,9 +1,10 @@
 """Discover the authorized computer B and activate its two shards when ready."""
 
-import ipaddress
 import json
 import os
 import subprocess
+import time
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -27,17 +28,26 @@ def run(args, **kwargs):
     return subprocess.run(args, cwd=ROOT, check=True, **kwargs)
 
 
-def discover():
-    status = json.loads(run(["tailscale", "status", "--json"], capture_output=True).stdout)
-    peers = [
-        peer for peer in status.get("Peer", {}).values()
-        if peer.get("HostName") == "hospital-b" and "tag:hospital-b" in peer.get("Tags", [])
-        and peer.get("Online")
-    ]
-    if len(peers) != 1:
-        return None
-    return next((str(ipaddress.IPv4Address(ip)) for ip in peers[0].get("TailscaleIPs", [])
-                 if ":" not in ip and ipaddress.IPv4Address(ip) in ipaddress.IPv4Network("100.64.0.0/10")), None)
+def healthy_campuses():
+    with urllib.request.urlopen("http://127.0.0.1:28000/health", timeout=5) as response:
+        if json.load(response)["status"] != "ok":
+            return set()
+    with urllib.request.urlopen("http://127.0.0.1:28000/campuses", timeout=5) as response:
+        return {item["campus_id"] for item in json.load(response)["items"]}
+
+
+def activate(expected):
+    run(["python3", "server-config.py"], timeout=30)
+    run(COMPOSE + ["restart", "proxy"], timeout=60)
+    run(COMPOSE + ["up", "-d", "--no-build", "--no-deps", "api"], timeout=60)
+    for _ in range(45):
+        try:
+            if healthy_campuses() == expected:
+                return
+        except (OSError, ValueError, KeyError):
+            pass
+        time.sleep(2)
+    raise RuntimeError("Campus verification failed after restart.")
 
 
 def write_remote(data):
@@ -50,35 +60,32 @@ def write_remote(data):
 
 def main():
     credentials = json.loads(CREDS.read_text())
-    host = discover()
-    if not host:
-        print("Waiting for hospital-b in the private network.")
-        return
-    target = {"host": host, **credentials}
+    target = {"host": "b-tunnel", **credentials}
     previous = json.loads(REMOTE.read_text()) if REMOTE.exists() else None
-    if previous == target:
-        return
     try:
         run(COMPOSE + ["exec", "-T", "api", "python", "-c", CHECK],
             input=json.dumps(target), text=True, capture_output=True, timeout=30)
     except (subprocess.SubprocessError, OSError):
-        print("Hospital B found; waiting for both MySQL databases.")
+        print("Waiting for computer B and both MySQL databases via SSH.")
         return
+    if previous == target:
+        try:
+            if healthy_campuses() == {1, 2, 3, 4}:
+                print("Four campuses connected and healthy.")
+                return
+        except (OSError, ValueError, KeyError):
+            pass
     write_remote(target)
     try:
-        run(["bash", "deploy-server.sh"], timeout=600)
-        import urllib.request
-        with urllib.request.urlopen("http://127.0.0.1:28000/campuses", timeout=10) as response:
-            campuses = json.load(response)["items"]
-        if {item["campus_id"] for item in campuses} != {1, 2, 3, 4}:
-            raise RuntimeError("Four-campus verification failed.")
+        activate({1, 2, 3, 4})
         print("Four campuses connected and healthy.")
     except Exception:
-        if previous is None:
+        rollback = previous if previous != target else None
+        if rollback is None:
             REMOTE.unlink(missing_ok=True)
         else:
-            write_remote(previous)
-        run(["bash", "deploy-server.sh"], timeout=600)
+            write_remote(rollback)
+        activate({1, 3} if rollback is None else {1, 2, 3, 4})
         raise
 
 
