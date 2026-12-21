@@ -1,0 +1,312 @@
+const $ = (selector) => document.querySelector(selector);
+const view = $('#view');
+const dialog = $('#editor');
+const roles = { patient: '患者', doctor: '医生', campus_admin: '院区管理员', super_admin: '总管理员' };
+const statuses = { draft: '未发布', open: '已放号', closed: '已停号', booked: '已预约', cancelled: '已退号', visiting: '接诊中', completed: '已完成' };
+const menus = {
+  guest: [['booking', '⌕', '预约挂号']],
+  patient: [['booking', '⌕', '预约挂号'], ['history', '▤', '我的挂号']],
+  doctor: [['doctor', '▤', '我的排班']],
+  campus_admin: [['admin-schedules', '▦', '排班与号源'], ['departments', '▣', '科室管理'], ['doctors', '♙', '医生管理'], ['admin-orders', '▤', '本院挂号']],
+  super_admin: [['statistics', '▦', '院区统计'], ['accounts', '♙', '开通后台账号']]
+};
+
+let session = null;
+try { session = JSON.parse(sessionStorage.getItem('hospital-session')); } catch { sessionStorage.removeItem('hospital-session'); }
+const state = { page: '', campuses: [], campus: null, department: '', date: '', schedule: null, generation: 0 };
+let dialogAction = null;
+let actions = new Map();
+let actionId = 0;
+
+function escape(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
+}
+
+async function api(path, method = 'GET', data) {
+  const headers = { Accept: 'application/json' };
+  if (session) headers.Authorization = `Bearer ${session.token}`;
+  if (data !== undefined) headers['Content-Type'] = 'application/json';
+  const response = await fetch(path, { method, headers, body: data === undefined ? undefined : JSON.stringify(data) });
+  let body;
+  try { body = await response.json(); } catch { throw new Error('服务暂时不可用，请稍后重试。'); }
+  if (!response.ok) throw new Error(body.error || `请求失败 (${response.status})`);
+  return body;
+}
+
+function notify(message, error = false) {
+  const notice = $('#notice');
+  notice.textContent = message;
+  notice.classList.toggle('error', error);
+  notice.hidden = false;
+}
+
+function clearNotice() { $('#notice').hidden = true; }
+function campusName(id) { return state.campuses.find((campus) => campus.campus_id === Number(id))?.name || `院区 ${id}`; }
+function userRole() { return session?.user?.role || 'guest'; }
+function badge(status) { return `<span class="badge ${escape(status)}">${escape(statuses[status] || status)}</span>`; }
+
+function formatDate(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return escape(value);
+  return new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(date);
+}
+
+function localDate(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return new Date(date.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 16);
+}
+
+function shortId(id) { return `<span title="${escape(id)}" class="mono">${escape(id?.slice(0, 10) || '—')}</span>`; }
+
+function button(label, handler, style = '', disabled = false) {
+  const id = String(++actionId);
+  actions.set(id, handler);
+  return `<button type="button" class="${escape(style)}" data-action="${id}" ${disabled ? 'disabled' : ''}>${escape(label)}</button>`;
+}
+
+function headline(title, subtitle, extra = '') {
+  return `<div class="headline"><div><h1>${escape(title)}</h1><p>${escape(subtitle)}</p></div>${extra}</div>`;
+}
+
+function table(headers, rows, empty = '暂无记录') {
+  if (!rows.length) return `<div class="empty"><strong>${escape(empty)}</strong></div>`;
+  return `<div class="table-wrap"><table><thead><tr>${headers.map((header) => `<th>${escape(header)}</th>`).join('')}</tr></thead><tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+
+function panel(title, content, extra = '') {
+  return `<section class="panel"><div class="panel-title"><h2>${escape(title)}</h2>${extra}</div>${content}</section>`;
+}
+
+function options(items, selected = '') {
+  return items.map(([value, label]) => `<option value="${escape(value)}" ${String(value) === String(selected) ? 'selected' : ''}>${escape(label)}</option>`).join('');
+}
+
+function field(name, label, type = 'text', value = '', choices = [], attributes = '') {
+  const control = type === 'select'
+    ? `<select name="${escape(name)}" required>${options(choices, value)}</select>`
+    : `<input name="${escape(name)}" type="${escape(type)}" value="${escape(value)}" ${attributes} required>`;
+  return `<label class="field"><span>${escape(label)}</span>${control}</label>`;
+}
+
+function openDialog(title, fields, action, label = '确认') {
+  $('#dialog-title').textContent = title;
+  $('#dialog-fields').innerHTML = fields;
+  $('#dialog-error').textContent = '';
+  $('#dialog-submit').textContent = label;
+  $('#dialog-submit').disabled = false;
+  dialogAction = action;
+  dialog.showModal();
+}
+
+function closeDialog() { if (dialog.open) dialog.close(); }
+$('#dialog-close').addEventListener('click', closeDialog);
+$('#dialog-cancel').addEventListener('click', closeDialog);
+$('#dialog-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!dialogAction) return;
+  const submit = $('#dialog-submit');
+  submit.disabled = true;
+  $('#dialog-error').textContent = '';
+  try { await dialogAction(Object.fromEntries(new FormData(event.currentTarget))); }
+  catch (error) { $('#dialog-error').textContent = error.message; }
+  finally { submit.disabled = false; }
+});
+
+function setSession(value) {
+  session = value;
+  if (value) sessionStorage.setItem('hospital-session', JSON.stringify(value));
+  else sessionStorage.removeItem('hospital-session');
+  state.schedule = null;
+  state.page = menus[userRole()][0][0];
+}
+
+function authDialog(register = false) {
+  const fields = [
+    ...(register ? [field('display_name', '姓名', 'text', '', [], 'maxlength="80" autocomplete="name"')] : []),
+    field('username', '账号', 'text', '', [], 'maxlength="40" autocomplete="username"'),
+    field('password', '密码', 'password', '', [], `maxlength="128" ${register ? 'minlength="8" autocomplete="new-password"' : 'autocomplete="current-password"'}`)
+  ].join('');
+  openDialog(register ? '患者注册' : '账号登录', fields + (register ? '<p class="dialog-text">密码至少 8 位。</p>' : '<p class="dialog-text">患者、医生、管理员使用各自的账号登录。</p>'), async (data) => {
+    if (register) await api('/auth/register', 'POST', data);
+    const result = await api('/auth/login', 'POST', { username: data.username, password: data.password });
+    setSession(result);
+    closeDialog();
+    await render();
+    notify(register ? '注册成功，已登录。' : '登录成功。');
+  }, register ? '注册并登录' : '登录');
+}
+
+function renderNavigation() {
+  const menu = menus[userRole()] || menus.guest;
+  if (!menu.some(([page]) => page === state.page)) state.page = menu[0][0];
+  $('#navigation').innerHTML = menu.map(([page, icon, label]) => `<button type="button" class="nav-button ${page === state.page ? 'active' : ''}" data-page="${page}"><span class="nav-icon">${icon}</span>${label}</button>`).join('');
+  $('#breadcrumb').textContent = `${roles[userRole()] || '门诊服务'} / ${menu.find(([page]) => page === state.page)[2]}`;
+  $('#identity').innerHTML = session
+    ? `<span class="identity-name">${escape(session.user.display_name)} <span class="identity-role">${escape(roles[session.user.role])}${session.user.campus_id ? ' · ' + escape(campusName(session.user.campus_id)) : ''}</span></span>${button('退出', async () => { setSession(null); await render(); }, 'secondary')}`
+    : `${button('患者注册', () => authDialog(true), 'secondary')}${button('登录', () => authDialog())}`;
+}
+
+async function mutate(path, method, data, message) {
+  await api(path, method, data);
+  closeDialog();
+  await render();
+  notify(message);
+}
+
+function confirmAction(title, description, action) {
+  openDialog(title, `<p class="dialog-text">${escape(description)}</p>`, action);
+}
+
+async function bookingPage() {
+  if (!state.campuses.length) return headline('预约挂号', '请选择就诊院区') + panel('院区', '<div class="empty">当前没有可用院区，请稍后重试。</div>');
+  if (!state.campuses.some((item) => item.campus_id === state.campus)) state.campus = state.campuses[0].campus_id;
+  const campus = state.campus;
+  const query = new URLSearchParams();
+  if (state.department) query.set('department_id', state.department);
+  if (state.date) query.set('date', state.date);
+  const [departmentResult, scheduleResult] = await Promise.all([
+    api(`/campuses/${campus}/departments`), api(`/campuses/${campus}/schedules?${query}`)
+  ]);
+  const departments = departmentResult.items;
+  const cards = state.campuses.map((item) => `<button class="campus-card ${item.campus_id === campus ? 'active' : ''}" type="button" data-campus="${item.campus_id}"><span class="campus-symbol">✚</span><strong>${escape(item.name)}</strong><small>${escape(item.address)}</small></button>`).join('');
+  const filters = `<div class="panel-body"><form id="booking-filter" class="filter-row"><label class="field"><span>科室</span><select name="department_id">${options([['', '全部科室'], ...departments.map((item) => [item.department_id, item.name])], state.department)}</select></label><label class="field"><span>就诊日期</span><input name="date" type="date" value="${escape(state.date)}"></label><button type="submit">查询号源</button></form></div>`;
+  const rows = scheduleResult.items.map((item) => [
+    `<strong>${escape(item.doctor_name)}</strong><small class="utility">${escape(departments.find((department) => department.department_id === item.department_id)?.name || '')}</small>`,
+    formatDate(item.starts_at), formatDate(item.ends_at), `<strong>${escape(item.remaining)}</strong>`,
+    button(item.remaining > 0 ? '预约挂号' : '已约满', () => {
+      if (!session) { authDialog(); return; }
+      confirmAction('确认挂号', `${campusName(campus)} · ${item.doctor_name} · ${formatDate(item.starts_at)}`, () => mutate('/patient/appointments', 'POST', { campus_id: campus, schedule_id: item.schedule_id }, '挂号成功，可在我的挂号中查看。'));
+    }, '', item.remaining <= 0)
+  ]);
+  return headline('预约挂号', '选择院区、科室与就诊日期，查询实时号源。') +
+    `<div class="home-banner"><div><strong>线上预约 · 就诊更便捷</strong><p>统一账号可查询各院区号源，并管理个人预约记录。</p></div><span class="banner-plus">✚</span></div><div class="campus-grid">${cards}</div>` +
+    panel(`${campusName(campus)}号源查询`, filters) + panel('可预约排班', table(['医生 / 科室', '开诊时间', '结束时间', '剩余号源', '操作'], rows, '当前条件下暂无可预约排班'), `<span class="muted">共 ${rows.length} 条</span>`);
+}
+
+async function ordersPage(admin = false) {
+  const { items } = await api(admin ? '/admin/appointments' : '/patient/appointments');
+  const rows = items.map((item) => [escape(campusName(item.campus_id)), shortId(item.appointment_id), shortId(item.schedule_id), badge(item.status), formatDate(item.created_at),
+    admin ? shortId(item.patient_id) : (item.status === 'booked' ? button('退号', () => confirmAction('确认退号', '退号后将释放该次预约的号源。', () => mutate(`/patient/appointments/${item.campus_id}/${item.appointment_id}/cancel`, 'POST', undefined, '退号成功。')), 'danger') : '—')]);
+  return headline(admin ? '本院挂号' : '我的挂号', admin ? '查看所属院区的挂号记录。' : '查看各院区的全部个人预约记录。', button('刷新', render, 'secondary')) + panel('挂号记录', table(['院区', '挂号单号', '排班编号', '预约状态', '预约时间', admin ? '患者编号' : '操作'], rows), `<span class="muted">共 ${rows.length} 条</span>`);
+}
+
+async function doctorPage() {
+  const { items } = await api('/doctor/schedules');
+  const rows = items.map((item) => [formatDate(item.starts_at), formatDate(item.ends_at), badge(item.state), `${escape(item.capacity - item.remaining)} / ${escape(item.capacity)}`, button('查看预约', async () => { state.schedule = item.schedule_id; await render(); }, 'secondary')]);
+  let patients = '';
+  if (state.schedule && items.some((item) => item.schedule_id === state.schedule)) {
+    const { items: appointments } = await api(`/doctor/schedules/${state.schedule}/appointments`);
+    const patientRows = appointments.map((item) => [escape(item.patient_name || '未知患者'), shortId(item.appointment_id), formatDate(item.created_at), badge(item.status),
+      item.status === 'booked' || item.status === 'visiting' ? button(item.status === 'booked' ? '开始接诊' : '完成接诊', () => mutate(`/doctor/appointments/${item.appointment_id}`, 'PATCH', { status: item.status === 'booked' ? 'visiting' : 'completed' }, '接诊状态已更新。')) : '—']);
+    patients = panel('预约患者名单', table(['患者姓名', '挂号单号', '预约时间', '挂号状态', '操作'], patientRows), button('关闭名单', async () => { state.schedule = null; await render(); }, 'secondary'));
+  }
+  return headline('我的排班', `${campusName(session.user.campus_id)} · 查看出诊安排与患者预约。`, button('刷新', render, 'secondary')) + panel('出诊排班', table(['开诊时间', '结束时间', '放号状态', '已预约 / 总号源', '操作'], rows)) + patients;
+}
+
+async function departmentsPage() {
+  const { items } = await api(`/campuses/${session.user.campus_id}/departments`);
+  const edit = (item) => openDialog(item ? '修改科室' : '新增科室', field('name', '科室名称', 'text', item?.name || '', [], 'maxlength="80"'), (data) => mutate(item ? `/admin/departments/${item.department_id}` : '/admin/departments', item ? 'PATCH' : 'POST', data, '科室已保存。'));
+  return headline('科室管理', `${campusName(session.user.campus_id)} · 维护院区科室。`, button('新增科室', () => edit())) + panel('科室列表', table(['科室名称', '科室编号', '操作'], items.map((item) => [escape(item.name), shortId(item.department_id), button('编辑', () => edit(item), 'secondary')])));
+}
+
+async function doctorsPage() {
+  const [{ items }, { items: departments }] = await Promise.all([api('/admin/doctors'), api(`/campuses/${session.user.campus_id}/departments`)]);
+  const choices = departments.map((item) => [item.department_id, item.name]);
+  const edit = (item) => openDialog(item ? '修改医生档案' : '新增医生档案', [
+    item ? field('name', '医生姓名', 'text', item.name, [], 'maxlength="80"') : field('user_id', '医生账号编号', 'text', '', [], 'maxlength="32"'),
+    field('department_id', '所属科室', 'select', item?.department_id, choices), field('title', '职称', 'text', item?.title || '', [], 'maxlength="50"')
+  ].join('') + (!item ? '<p class="dialog-text">使用总管理员开通医生账号后返回的账号编号。</p>' : ''), (data) => mutate(item ? `/admin/doctors/${item.doctor_id}` : '/admin/doctors', item ? 'PATCH' : 'POST', data, '医生档案已保存。'));
+  return headline('医生管理', `${campusName(session.user.campus_id)} · 新建和维护医生档案。`, button('新增医生', () => edit())) + panel('医生列表', table(['医生姓名', '科室', '职称', '操作'], items.map((item) => [escape(item.name), escape(departments.find((department) => department.department_id === item.department_id)?.name), escape(item.title), button('编辑', () => edit(item), 'secondary')])));
+}
+
+async function adminSchedulesPage() {
+  const [{ items }, { items: doctors }] = await Promise.all([api('/admin/schedules'), api('/admin/doctors')]);
+  const choices = doctors.map((item) => [item.doctor_id, item.name]);
+  const edit = (item) => {
+    const dateFields = !item || item.state === 'draft';
+    const fields = [
+      !item ? field('doctor_id', '出诊医生', 'select', '', choices) : '',
+      dateFields ? field('starts_at', '开诊时间（北京时间）', 'datetime-local', localDate(item?.starts_at)) + field('ends_at', '结束时间（北京时间）', 'datetime-local', localDate(item?.ends_at)) : '',
+      field('capacity', '总号源', 'number', item?.capacity ?? 20, [], 'min="1" max="1000" step="1"')
+    ].join('');
+    openDialog(item ? '调整排班' : '新建排班', fields, (data) => {
+      data.capacity = Number(data.capacity);
+      if (dateFields) { data.starts_at += ':00+08:00'; data.ends_at += ':00+08:00'; }
+      return mutate(item ? `/admin/schedules/${item.schedule_id}` : '/admin/schedules', item ? 'PATCH' : 'POST', data, '排班已保存。');
+    });
+  };
+  const rows = items.map((item) => [escape(doctors.find((doctor) => doctor.doctor_id === item.doctor_id)?.name || item.doctor_id), formatDate(item.starts_at), formatDate(item.ends_at), `${escape(item.remaining)} / ${escape(item.capacity)}`, badge(item.state), `<div class="actions">${item.state !== 'closed' && new Date(item.starts_at) > new Date() ? button('调整', () => edit(item), 'secondary') : ''}${item.state === 'draft' && new Date(item.starts_at) > new Date() ? button('发布', () => mutate(`/admin/schedules/${item.schedule_id}`, 'PATCH', { state: 'open' }, '已发布号源。')) : ''}${item.state === 'open' ? button('停号', () => confirmAction('停止放号', '停止后该排班将不再接受新预约。', () => mutate(`/admin/schedules/${item.schedule_id}`, 'PATCH', { state: 'closed' }, '已停止放号。')), 'danger') : ''}</div>`]);
+  return headline('排班与号源', `${campusName(session.user.campus_id)} · 创建、发布与维护门诊排班。`, button('新建排班', () => edit(), '', !doctors.length)) + panel('排班列表', table(['医生', '开诊时间', '结束时间', '剩余 / 总号源', '状态', '操作'], rows));
+}
+
+async function statisticsPage() {
+  const { items } = await api('/admin/statistics');
+  const total = items.reduce((sum, item) => sum + Number(item.total), 0);
+  const cards = [['接入院区', state.campuses.length], ['累计挂号', total], ['已完成', items.filter((item) => item.status === 'completed').reduce((sum, item) => sum + Number(item.total), 0)], ['已退号', items.filter((item) => item.status === 'cancelled').reduce((sum, item) => sum + Number(item.total), 0)]];
+  return headline('院区统计', '查看多院区实时挂号汇总。', button('刷新', render, 'secondary')) + `<div class="stat-grid">${cards.map(([label, count]) => `<div class="stat"><span class="muted">${escape(label)}</span><strong>${escape(count)}</strong></div>`).join('')}</div>` + panel('各院区挂号状态', table(['院区', '挂号状态', '数量'], items.map((item) => [escape(campusName(item.campus_id)), badge(item.status), escape(item.total)])));
+}
+
+function accountsPage() {
+  const openAccount = () => openDialog('开通后台账号', [field('username', '登录账号', 'text', '', [], 'maxlength="40"'), field('display_name', '姓名', 'text', '', [], 'maxlength="80"'), field('password', '密码（至少 8 位）', 'password', '', [], 'minlength="8" maxlength="128"'), field('role', '账号角色', 'select', 'doctor', [['doctor', '医生'], ['campus_admin', '院区管理员']]), field('campus_id', '所属院区', 'select', '', state.campuses.map((item) => [item.campus_id, item.name]))].join(''), async (data) => {
+    data.campus_id = Number(data.campus_id);
+    const result = await api('/admin/accounts', 'POST', data);
+    closeDialog();
+    await render();
+    notify(`账号已开通，账号编号：${result.user_id}`);
+  }, '开通账号');
+  return headline('开通后台账号', '为医生与院区管理员分配账号和所属院区。', button('开通账号', openAccount)) + panel('角色权限', table(['角色', '权限范围'], [['医生', '本人排班、患者预约名单与接诊状态'], ['院区管理员', '所属院区的科室、医生、排班、号源及挂号记录']]));
+}
+
+const pages = { booking: bookingPage, history: () => ordersPage(), doctor: doctorPage, 'admin-schedules': adminSchedulesPage, departments: departmentsPage, doctors: doctorsPage, 'admin-orders': () => ordersPage(true), statistics: statisticsPage, accounts: accountsPage };
+
+async function render() {
+  const generation = ++state.generation;
+  actions = new Map();
+  renderNavigation();
+  view.innerHTML = '<div class="panel loading">正在加载…</div>';
+  try {
+    const html = await pages[state.page]();
+    if (generation === state.generation) view.innerHTML = html;
+  } catch (error) {
+    if (generation === state.generation) {
+      view.innerHTML = `<div class="panel empty"><strong>加载失败</strong>${escape(error.message)}<div style="margin-top:16px">${button('重试', render, 'secondary')}</div></div>`;
+    }
+  }
+}
+
+document.addEventListener('click', async (event) => {
+  const target = event.target.closest('button');
+  if (!target || target.disabled) return;
+  if (target.dataset.page) { clearNotice(); state.page = target.dataset.page; state.schedule = null; await render(); return; }
+  if (target.dataset.campus) { clearNotice(); state.campus = Number(target.dataset.campus); state.department = ''; await render(); return; }
+  const handler = actions.get(target.dataset.action);
+  if (!handler) return;
+  clearNotice();
+  target.disabled = true;
+  try { await handler(); } catch (error) { notify(error.message, true); }
+  finally { target.disabled = false; }
+});
+
+view.addEventListener('submit', async (event) => {
+  if (event.target.id !== 'booking-filter') return;
+  event.preventDefault();
+  const data = new FormData(event.target);
+  state.department = data.get('department_id');
+  state.date = data.get('date');
+  await render();
+});
+
+async function initialize() {
+  try {
+    const { items } = await api('/campuses');
+    state.campuses = items;
+    $('#connection').textContent = `${items.length} 个院区已接入`;
+    $('.connection-dot').classList.add('online');
+  } catch (error) { $('#connection').textContent = '数据库连接异常'; notify(error.message, true); }
+  await render();
+}
+
+initialize();

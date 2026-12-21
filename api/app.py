@@ -184,6 +184,10 @@ def create_app():
             first("SELECT department_id FROM department WHERE campus_id=%s LIMIT 1", campus_id)
         return {"status": "ok"}
 
+    @app.get("/")
+    def home():
+        return app.send_static_file("index.html")
+
     @app.post("/auth/register")
     def register():
         return new_account(input_body(), "patient")

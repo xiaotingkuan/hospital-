@@ -10,10 +10,10 @@ KbdInteractiveAuthentication no
 PermitRootLogin no
 PermitEmptyPasswords no
 UsePAM no
-AllowTcpForwarding remote
+AllowTcpForwarding yes
 GatewayPorts clientspecified
 PermitListen 0.0.0.0:23362 0.0.0.0:23364
-PermitOpen none
+PermitOpen api:8000
 AllowStreamLocalForwarding no
 AllowAgentForwarding no
 X11Forwarding no

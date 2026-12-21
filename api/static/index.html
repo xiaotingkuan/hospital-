@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>多院区门诊挂号系统</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#"><span class="brand-mark">+</span><span>门诊挂号系统<small>多院区医疗服务</small></span></a>
+      <div class="nav-label">工作台</div>
+      <nav id="navigation" aria-label="功能导航"></nav>
+      <div class="sidebar-footer"><span class="connection-dot"></span><span id="connection">正在连接数据库…</span></div>
+    </aside>
+    <main>
+      <header class="topbar"><span id="breadcrumb">门诊服务 / 预约挂号</span><div id="identity"></div></header>
+      <div class="content">
+        <div id="notice" role="status" hidden></div>
+        <section id="view" aria-live="polite"></section>
+      </div>
+    </main>
+  </div>
+  <dialog id="editor"><form id="dialog-form"><div class="dialog-header"><h2 id="dialog-title"></h2><button class="icon-button" type="button" id="dialog-close" aria-label="关闭">×</button></div><div id="dialog-fields"></div><div class="dialog-actions"><button class="secondary" type="button" id="dialog-cancel">取消</button><button type="submit" id="dialog-submit">确认</button></div><div id="dialog-error" role="alert"></div></form></dialog>
+</body>
+</html>
