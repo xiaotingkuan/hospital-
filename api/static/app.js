@@ -10,6 +10,13 @@ const menus = {
   campus_admin: [['admin-schedules', '▦', '排班与号源'], ['departments', '▣', '科室管理'], ['doctors', '♙', '医生管理'], ['admin-orders', '▤', '本院挂号']],
   super_admin: [['statistics', '▦', '院区统计'], ['accounts', '♙', '开通后台账号']]
 };
+const portals = {
+  patient: { name: '患者端', roles: ['patient'], icon: '✚', description: '查询院区号源、预约挂号与个人挂号记录。' },
+  doctor: { name: '医生端', roles: ['doctor'], icon: '♙', description: '查看本人排班、患者预约名单和接诊状态。' },
+  admin: { name: '管理员端', roles: ['campus_admin', 'super_admin'], icon: '▦', description: '维护院区资源、排班号源及全院挂号统计。' }
+};
+const portal = location.pathname.replace(/^\//, '') || 'home';
+const currentPortal = portals[portal];
 
 let session = null;
 try { session = JSON.parse(sessionStorage.getItem('hospital-session')); } catch { sessionStorage.removeItem('hospital-session'); }
@@ -120,7 +127,14 @@ function setSession(value) {
   if (value) sessionStorage.setItem('hospital-session', JSON.stringify(value));
   else sessionStorage.removeItem('hospital-session');
   state.schedule = null;
-  state.page = menus[userRole()][0][0];
+  state.page = activeMenu()[0][0];
+}
+
+function activeMenu() {
+  if (portal === 'home') return [['home', '⌂', '系统入口']];
+  if (session) return menus[userRole()];
+  if (portal === 'patient') return menus.guest;
+  return [['staff-login', '♙', `${currentPortal.name}登录`]];
 }
 
 function authDialog(register = false) {
@@ -129,9 +143,10 @@ function authDialog(register = false) {
     field('username', '账号', 'text', '', [], 'maxlength="40" autocomplete="username"'),
     field('password', '密码', 'password', '', [], `maxlength="128" ${register ? 'minlength="8" autocomplete="new-password"' : 'autocomplete="current-password"'}`)
   ].join('');
-  openDialog(register ? '患者注册' : '账号登录', fields + (register ? '<p class="dialog-text">密码至少 8 位。</p>' : '<p class="dialog-text">患者、医生、管理员使用各自的账号登录。</p>'), async (data) => {
+  openDialog(register ? '患者注册' : `${currentPortal.name}登录`, fields + (register ? '<p class="dialog-text">密码至少 8 位。</p>' : ''), async (data) => {
     if (register) await api('/auth/register', 'POST', data);
     const result = await api('/auth/login', 'POST', { username: data.username, password: data.password });
+    if (!currentPortal.roles.includes(result.user.role)) throw new Error(`此账号属于${roles[result.user.role]}，请从对应入口登录。`);
     setSession(result);
     closeDialog();
     await render();
@@ -140,13 +155,24 @@ function authDialog(register = false) {
 }
 
 function renderNavigation() {
-  const menu = menus[userRole()] || menus.guest;
+  const menu = activeMenu();
   if (!menu.some(([page]) => page === state.page)) state.page = menu[0][0];
-  $('#navigation').innerHTML = menu.map(([page, icon, label]) => `<button type="button" class="nav-button ${page === state.page ? 'active' : ''}" data-page="${page}"><span class="nav-icon">${icon}</span>${label}</button>`).join('');
-  $('#breadcrumb').textContent = `${roles[userRole()] || '门诊服务'} / ${menu.find(([page]) => page === state.page)[2]}`;
-  $('#identity').innerHTML = session
+  $('#navigation').innerHTML = menu.map(([page, icon, label]) => `<button type="button" class="nav-button ${page === state.page ? 'active' : ''}" data-page="${page}"><span class="nav-icon">${icon}</span>${label}</button>`).join('') + (portal === 'home' ? '' : '<a class="nav-button" href="/"><span class="nav-icon">⌂</span>返回系统入口</a>');
+  $('#breadcrumb').textContent = portal === 'home' ? '澄州市安和医院 / 系统入口' : `${currentPortal.name} / ${menu.find(([page]) => page === state.page)[2]}`;
+  $('#identity').innerHTML = portal === 'home' ? '' : session
     ? `<span class="identity-name">${escape(session.user.display_name)} <span class="identity-role">${escape(roles[session.user.role])}${session.user.campus_id ? ' · ' + escape(campusName(session.user.campus_id)) : ''}</span></span>${button('退出', async () => { setSession(null); await render(); }, 'secondary')}`
-    : `${button('患者注册', () => authDialog(true), 'secondary')}${button('登录', () => authDialog())}`;
+    : `${portal === 'patient' ? button('患者注册', () => authDialog(true), 'secondary') : ''}${button('登录', () => authDialog())}`;
+}
+
+function homePage() {
+  return headline('澄州市安和医院', '多院区门诊挂号服务 · 请选择使用入口') +
+    `<div class="portal-grid">${Object.entries(portals).map(([key, item]) => `<a href="/${key}" class="portal-card"><span class="portal-icon">${item.icon}</span><h2>${item.name}</h2><p>${item.description}</p><span class="portal-enter">进入${item.name} <span>→</span></span></a>`).join('')}</div>` +
+    panel('服务院区', `<div class="portal-campus-list">${state.campuses.map((campus) => `<div><strong>${escape(campus.name)}</strong><p>${escape(campus.address)}</p></div>`).join('')}</div>`);
+}
+
+function staffLoginPage() {
+  return headline(currentPortal.name, currentPortal.description) +
+    `<section class="panel staff-login"><span class="portal-icon">${currentPortal.icon}</span><h2>${currentPortal.name}登录</h2><p>${portal === 'admin' ? '院区管理员与总管理员使用各自账号登录。' : '请使用医院开通的医生账号登录。'}</p>${button('登录工作台', () => authDialog())}</section>`;
 }
 
 async function mutate(path, method, data, message) {
@@ -260,7 +286,7 @@ function accountsPage() {
   return headline('开通后台账号', '为医生与院区管理员分配账号和所属院区。', button('开通账号', openAccount)) + panel('角色权限', table(['角色', '权限范围'], [['医生', '本人排班、患者预约名单与接诊状态'], ['院区管理员', '所属院区的科室、医生、排班、号源及挂号记录']]));
 }
 
-const pages = { booking: bookingPage, history: () => ordersPage(), doctor: doctorPage, 'admin-schedules': adminSchedulesPage, departments: departmentsPage, doctors: doctorsPage, 'admin-orders': () => ordersPage(true), statistics: statisticsPage, accounts: accountsPage };
+const pages = { home: homePage, 'staff-login': staffLoginPage, booking: bookingPage, history: () => ordersPage(), doctor: doctorPage, 'admin-schedules': adminSchedulesPage, departments: departmentsPage, doctors: doctorsPage, 'admin-orders': () => ordersPage(true), statistics: statisticsPage, accounts: accountsPage };
 
 async function render() {
   const generation = ++state.generation;
@@ -300,6 +326,7 @@ view.addEventListener('submit', async (event) => {
 });
 
 async function initialize() {
+  if (currentPortal && session && !currentPortal.roles.includes(userRole())) setSession(null);
   try {
     const { items } = await api('/campuses');
     state.campuses = items;

@@ -14,6 +14,23 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 CAMPUS_TIMEZONE = timezone(timedelta(hours=8))
 CAMPUS_IDS = (1, 2, 3, 4)
+DEMO_CAMPUSES = (
+    (1, "中心院区", "模拟地址一", "澄州市云川区安和路88号", "全科医学科", "林知远", "主任医师"),
+    (2, "东院区", "模拟地址二", "澄州市东湖区景明路168号", "内科门诊", "沈亦宁", "主治医师"),
+    (3, "北院区", "模拟地址三", "澄州市北辰区松岭路36号", "骨科门诊", "周明川", "副主任医师"),
+    (4, "南院区", "模拟地址四", "澄州市南溪区青禾路120号", "儿科门诊", "许文静", "主治医师"),
+)
+DEMO_ACCOUNTS = (
+    (1, "doctor_central", "中心院区演示医生", "林知远", "doctor", 1),
+    (2, "doctor_east", "东院区演示医生", "沈亦宁", "doctor", 2),
+    (3, "admin_central", "中心院区管理员", "刘晓琳", "campus_admin", 1),
+    (4, "admin_east", "东院区管理员", "顾文欣", "campus_admin", 2),
+    (5, "admin_all", "总管理员", "赵明德", "super_admin", None),
+    (6, "doctor_north", "北院区演示医生", "周明川", "doctor", 3),
+    (7, "doctor_south", "南院区演示医生", "许文静", "doctor", 4),
+    (8, "admin_north", "北院区管理员", "陈慧敏", "campus_admin", 3),
+    (9, "admin_south", "南院区管理员", "何雨晴", "campus_admin", 4),
+)
 
 
 def create_app():
@@ -161,21 +178,56 @@ def create_app():
     def seed_demo():
         """Create demo accounts for the four campuses."""
         password = os.environ["DEMO_PASSWORD"]
-        accounts = [
-            ("30000000000000000000000000000001", "doctor_central", "中心院区演示医生", "doctor", 1),
-            ("30000000000000000000000000000002", "doctor_east", "东院区演示医生", "doctor", 2),
-            ("30000000000000000000000000000003", "admin_central", "中心院区管理员", "campus_admin", 1),
-            ("30000000000000000000000000000004", "admin_east", "东院区管理员", "campus_admin", 2),
-            ("30000000000000000000000000000005", "admin_all", "总管理员", "super_admin", None),
-            ("30000000000000000000000000000006", "doctor_north", "北院区演示医生", "doctor", 3),
-            ("30000000000000000000000000000007", "doctor_south", "南院区演示医生", "doctor", 4),
-            ("30000000000000000000000000000008", "admin_north", "北院区管理员", "campus_admin", 3),
-            ("30000000000000000000000000000009", "admin_south", "南院区管理员", "campus_admin", 4),
-        ]
-        for user_id, username, name, role, campus_id in accounts:
+        for index, username, _, name, role, campus_id in DEMO_ACCOUNTS:
+            user_id = f"3{index:031d}"
             if first("SELECT user_id FROM user_account WHERE user_id=%s", user_id) is None:
                 insert_account(user_id, username, password, name, role, campus_id)
         click.echo("Demo accounts ready.")
+
+    @app.cli.command("refresh-demo-profile")
+    def refresh_demo_profile():
+        """Replace placeholder demo profiles and add daytime demonstration schedules."""
+        for index, username, old_name, name, _, _ in DEMO_ACCOUNTS:
+            execute("UPDATE user_account SET display_name=%s WHERE user_id=%s AND username=%s AND display_name=%s",
+                    name, f"3{index:031d}", username, old_name)
+        if 1 in enabled_campuses:
+            for prefix, name in (("Moved", "心血管内科"), ("Renamed", "消化内科")):
+                old_department = first("SELECT department_id FROM department WHERE campus_id=1 AND name LIKE %s ORDER BY department_id LIMIT 1",
+                                       prefix + " %")
+                if old_department and not first("SELECT department_id FROM department WHERE campus_id=1 AND name=%s", name):
+                    execute("UPDATE department SET name=%s WHERE campus_id=1 AND department_id=%s",
+                            name, old_department["department_id"])
+            execute("UPDATE doctor SET name='宋雅文' WHERE campus_id=1 AND name='Edited doctor'")
+            execute("UPDATE user_account SET display_name='宋雅文' WHERE role='doctor' AND display_name='Smoke doctor'")
+        tomorrow = datetime.now(CAMPUS_TIMEZONE).date() + timedelta(days=1)
+        for campus_id, campus, old_address, address, department, doctor, title in DEMO_CAMPUSES:
+            execute("UPDATE campus SET address=%s WHERE campus_id=%s AND address=%s", address, campus_id, old_address)
+            if campus_id not in enabled_campuses:
+                continue
+            department_id = f"1{campus_id:031d}"
+            doctor_id = f"2{campus_id:031d}"
+            execute("UPDATE department SET name=%s WHERE campus_id=%s AND department_id=%s AND name='全科'",
+                    department, campus_id, department_id)
+            execute("UPDATE doctor SET name=%s, title=%s WHERE campus_id=%s AND doctor_id=%s AND name=%s",
+                    doctor, title, campus_id, doctor_id, campus + "演示医生")
+            starts_at = datetime.combine(tomorrow, time(9), CAMPUS_TIMEZONE).astimezone(timezone.utc).replace(tzinfo=None)
+            ends_at = starts_at + timedelta(hours=2)
+            db = database()
+            db.begin()
+            try:
+                lock_doctor(campus_id, doctor_id)
+                overlapping = first("""SELECT schedule_id FROM schedule WHERE campus_id=%s AND doctor_id=%s
+                                       AND starts_at<%s AND ends_at>%s LIMIT 1 FOR UPDATE""",
+                                    campus_id, doctor_id, ends_at, starts_at)
+                if overlapping is None:
+                    execute("""INSERT INTO schedule (campus_id, schedule_id, doctor_id, starts_at, ends_at, state, capacity, remaining)
+                               VALUES (%s,%s,%s,%s,%s,'open',20,20)""",
+                            campus_id, uuid4().hex, doctor_id, starts_at, ends_at)
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+        click.echo("Hospital demo profiles and schedules ready.")
 
     @app.get("/health")
     def health():
@@ -185,6 +237,9 @@ def create_app():
         return {"status": "ok"}
 
     @app.get("/")
+    @app.get("/patient")
+    @app.get("/doctor")
+    @app.get("/admin")
     def home():
         return app.send_static_file("index.html")
 

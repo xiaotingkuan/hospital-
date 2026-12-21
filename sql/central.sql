@@ -18,8 +18,8 @@ CREATE TABLE user_account (
 );
 
 INSERT INTO department (campus_id, department_id, name)
-VALUES (1, '10000000000000000000000000000001', '全科');
+VALUES (1, '10000000000000000000000000000001', '全科医学科');
 
 INSERT INTO doctor (campus_id, doctor_id, department_id, user_id, name, title)
 VALUES (1, '20000000000000000000000000000001', '10000000000000000000000000000001',
-        '30000000000000000000000000000001', '中心院区演示医生', '主治医师');
+        '30000000000000000000000000000001', '林知远', '主任医师');
