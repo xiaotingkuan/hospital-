@@ -5,3 +5,6 @@ remote-b.json
 /proxy/server-conf/
 /hospital-v2-server-release.tar.gz
 __pycache__/
+.env.remote-b
+/b-enrollment.json
+/b-credentials.json
