@@ -644,14 +644,36 @@ def create_app():
             "capacity": capacity, "remaining": remaining,
         }
 
+    def patient_accounts(appointments):
+        patient_ids = tuple({item["patient_id"] for item in appointments})
+        if not patient_ids:
+            return {}
+        placeholders = ",".join(["%s"] * len(patient_ids))
+        return {row["user_id"]: row for row in rows(
+            f"SELECT user_id, username, display_name FROM user_account WHERE user_id IN ({placeholders})",
+            *patient_ids,
+        )}
+
     @app.get("/admin/appointments")
     @authenticate("campus_admin")
     def admin_appointments():
-        return {"items": rows(
-            """SELECT campus_id, appointment_id, schedule_id, patient_id, status, created_at
-               FROM appointment WHERE campus_id=%s ORDER BY created_at DESC, appointment_id""",
+        items = rows(
+            """SELECT a.campus_id, a.appointment_id, a.schedule_id, a.patient_id, a.status,
+                      a.created_at, a.cancelled_at, s.starts_at, s.ends_at,
+                      d.doctor_id, d.name AS doctor_name, d.title AS doctor_title,
+                      dep.name AS department_name
+               FROM appointment a JOIN schedule s ON a.campus_id=s.campus_id AND a.schedule_id=s.schedule_id
+               JOIN doctor d ON s.campus_id=d.campus_id AND s.doctor_id=d.doctor_id
+               JOIN department dep ON d.campus_id=dep.campus_id AND d.department_id=dep.department_id
+               WHERE a.campus_id=%s ORDER BY a.created_at DESC, a.appointment_id""",
             g.user["campus_id"],
-        )}
+        )
+        accounts = patient_accounts(items)
+        for item in items:
+            patient = accounts.get(item["patient_id"], {})
+            item["patient_name"] = patient.get("display_name")
+            item["patient_username"] = patient.get("username")
+        return {"items": items}
 
     @app.get("/patient/appointments")
     @authenticate("patient")
@@ -762,18 +784,9 @@ def create_app():
                FROM appointment WHERE campus_id=%s AND schedule_id=%s ORDER BY created_at, appointment_id""",
             campus_id, schedule_id,
         )
-        patient_ids = tuple({item["patient_id"] for item in items})
-        if patient_ids:
-            placeholders = ",".join(["%s"] * len(patient_ids))
-            names = {
-                row["user_id"]: row["display_name"]
-                for row in rows(
-                    f"SELECT user_id, display_name FROM user_account WHERE user_id IN ({placeholders})",
-                    *patient_ids,
-                )
-            }
-            for item in items:
-                item["patient_name"] = names.get(item.pop("patient_id"))
+        accounts = patient_accounts(items)
+        for item in items:
+            item["patient_name"] = accounts.get(item.pop("patient_id"), {}).get("display_name")
         return {"items": items}
 
     @app.patch("/doctor/appointments/<appointment_id>")

@@ -214,9 +214,31 @@ async function bookingPage() {
 
 async function ordersPage(admin = false) {
   const { items } = await api(admin ? '/admin/appointments' : '/patient/appointments');
+  if (admin) {
+    const detail = (item) => {
+      const info = [
+        ['院区', campusName(item.campus_id)], ['患者姓名', item.patient_name], ['患者账号', item.patient_username],
+        ['患者编号', item.patient_id], ['科室', item.department_name], ['医生姓名', item.doctor_name],
+        ['医生职称', item.doctor_title], ['医生编号', item.doctor_id], ['开诊时间', formatDate(item.starts_at)],
+        ['结束时间', formatDate(item.ends_at)], ['挂号状态', statuses[item.status]], ['预约时间', formatDate(item.created_at)],
+        ['退号时间', formatDate(item.cancelled_at)], ['挂号单号', item.appointment_id], ['排班编号', item.schedule_id]
+      ];
+      openDialog('挂号详情', `<dl class="appointment-details">${info.map(([label, value]) => `<dt>${escape(label)}</dt><dd>${escape(value || '—')}</dd>`).join('')}</dl>`, () => closeDialog(), '关闭详情');
+    };
+    const rows = items.map((item) => [
+      escape(campusName(item.campus_id)),
+      `<strong>${escape(item.patient_name || '未知患者')}</strong><small class="utility">${escape(item.patient_username || '—')}</small>`,
+      `${escape(item.department_name)}<small class="utility">${escape(item.doctor_name)} · ${escape(item.doctor_title)}</small>`,
+      `${formatDate(item.starts_at)}<small class="utility">至 ${formatDate(item.ends_at)}</small>`,
+      `${badge(item.status)}${item.cancelled_at ? `<small class="utility">退号 ${formatDate(item.cancelled_at)}</small>` : ''}`,
+      formatDate(item.created_at),
+      `${shortId(item.appointment_id)}<div class="actions" style="margin-top:5px">${button('详情', () => detail(item), 'secondary')}</div>`
+    ]);
+    return headline('本院挂号', '查看本院患者、医生、科室及预约信息。', button('刷新', render, 'secondary')) + panel('挂号记录', table(['院区', '患者 / 账号', '科室 / 医生', '就诊时段', '挂号状态', '预约时间', '挂号单号'], rows), `<span class="muted">共 ${rows.length} 条</span>`);
+  }
   const rows = items.map((item) => [escape(campusName(item.campus_id)), shortId(item.appointment_id), shortId(item.schedule_id), badge(item.status), formatDate(item.created_at),
-    admin ? shortId(item.patient_id) : (item.status === 'booked' ? button('退号', () => confirmAction('确认退号', '退号后将释放该次预约的号源。', () => mutate(`/patient/appointments/${item.campus_id}/${item.appointment_id}/cancel`, 'POST', undefined, '退号成功。')), 'danger') : '—')]);
-  return headline(admin ? '本院挂号' : '我的挂号', admin ? '查看所属院区的挂号记录。' : '查看各院区的全部个人预约记录。', button('刷新', render, 'secondary')) + panel('挂号记录', table(['院区', '挂号单号', '排班编号', '预约状态', '预约时间', admin ? '患者编号' : '操作'], rows), `<span class="muted">共 ${rows.length} 条</span>`);
+    item.status === 'booked' ? button('退号', () => confirmAction('确认退号', '退号后将释放该次预约的号源。', () => mutate(`/patient/appointments/${item.campus_id}/${item.appointment_id}/cancel`, 'POST', undefined, '退号成功。')), 'danger') : '—']);
+  return headline('我的挂号', '查看各院区的全部个人预约记录。', button('刷新', render, 'secondary')) + panel('挂号记录', table(['院区', '挂号单号', '排班编号', '预约状态', '预约时间', '操作'], rows), `<span class="muted">共 ${rows.length} 条</span>`);
 }
 
 async function doctorPage() {
