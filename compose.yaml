@@ -58,6 +58,7 @@ services:
       - "127.0.0.1:23307:3307"
     volumes:
       - ./proxy/conf:/opt/shardingsphere-proxy/conf:ro
+      - proxy-logs:/opt/shardingsphere-proxy/logs
     depends_on:
       mysql-central:
         condition: service_healthy
@@ -80,6 +81,7 @@ services:
       - proxy
 
 volumes:
+  proxy-logs:
   central-data:
   east-data:
   north-data:

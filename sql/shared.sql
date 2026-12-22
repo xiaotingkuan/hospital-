@@ -21,6 +21,7 @@ CREATE TABLE doctor (
     user_id CHAR(32) NOT NULL,
     name VARCHAR(80) NOT NULL,
     title VARCHAR(50) NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
     PRIMARY KEY (campus_id, doctor_id),
     UNIQUE (campus_id, user_id),
     FOREIGN KEY (campus_id, department_id) REFERENCES department (campus_id, department_id)
@@ -64,3 +65,5 @@ CREATE TABLE appointment (
 INSERT INTO campus (campus_id, name, address)
 VALUES (1, '中心院区', '澄州市云川区安和路88号'), (2, '东院区', '澄州市东湖区景明路168号'),
        (3, '北院区', '澄州市北辰区松岭路36号'), (4, '南院区', '澄州市南溪区青禾路120号');
+
+GRANT XA_RECOVER_ADMIN ON *.* TO 'hospital'@'%';

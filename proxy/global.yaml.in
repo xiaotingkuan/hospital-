@@ -6,6 +6,7 @@ authority:
   privilege:
     type: ALL_PERMITTED
 transaction:
-  defaultType: LOCAL
+  defaultType: XA
+  providerType: Atomikos
 props:
   proxy-frontend-database-protocol-type: MySQL

@@ -8,7 +8,7 @@ const menus = {
   patient: [['booking', '⌕', '预约挂号'], ['history', '▤', '我的挂号']],
   doctor: [['doctor', '▤', '我的排班']],
   campus_admin: [['admin-schedules', '▦', '排班与号源'], ['departments', '▣', '科室管理'], ['doctors', '♙', '医生管理'], ['admin-orders', '▤', '本院挂号']],
-  super_admin: [['statistics', '▦', '院区统计'], ['accounts', '♙', '开通后台账号']]
+  super_admin: [['statistics', '▦', '院区统计'], ['all-doctors', '♙', '全院医生管理'], ['accounts', '♙', '开通后台账号']]
 };
 const portals = {
   patient: { name: '患者端', roles: ['patient'], icon: '✚', description: '查询院区号源、预约挂号与个人挂号记录。' },
@@ -221,15 +221,16 @@ async function ordersPage(admin = false) {
 
 async function doctorPage() {
   const { items } = await api('/doctor/schedules');
-  const rows = items.map((item) => [formatDate(item.starts_at), formatDate(item.ends_at), badge(item.state), `${escape(item.capacity - item.remaining)} / ${escape(item.capacity)}`, button('查看预约', async () => { state.schedule = item.schedule_id; await render(); }, 'secondary')]);
+  const rows = items.map((item) => [escape(campusName(item.campus_id)), formatDate(item.starts_at), formatDate(item.ends_at), badge(item.state), `${escape(item.capacity - item.remaining)} / ${escape(item.capacity)}`, button('查看预约', async () => { state.schedule = { id: item.schedule_id, campus: item.campus_id }; await render(); }, 'secondary')]);
   let patients = '';
-  if (state.schedule && items.some((item) => item.schedule_id === state.schedule)) {
-    const { items: appointments } = await api(`/doctor/schedules/${state.schedule}/appointments`);
+  if (state.schedule && items.some((item) => item.schedule_id === state.schedule.id && item.campus_id === state.schedule.campus)) {
+    const campus = state.schedule.campus;
+    const { items: appointments } = await api(`/doctor/schedules/${state.schedule.id}/appointments?campus_id=${campus}`);
     const patientRows = appointments.map((item) => [escape(item.patient_name || '未知患者'), shortId(item.appointment_id), formatDate(item.created_at), badge(item.status),
-      item.status === 'booked' || item.status === 'visiting' ? button(item.status === 'booked' ? '开始接诊' : '完成接诊', () => mutate(`/doctor/appointments/${item.appointment_id}`, 'PATCH', { status: item.status === 'booked' ? 'visiting' : 'completed' }, '接诊状态已更新。')) : '—']);
-    patients = panel('预约患者名单', table(['患者姓名', '挂号单号', '预约时间', '挂号状态', '操作'], patientRows), button('关闭名单', async () => { state.schedule = null; await render(); }, 'secondary'));
+      item.status === 'booked' || item.status === 'visiting' ? button(item.status === 'booked' ? '开始接诊' : '完成接诊', () => mutate(`/doctor/appointments/${item.appointment_id}?campus_id=${campus}`, 'PATCH', { status: item.status === 'booked' ? 'visiting' : 'completed' }, '接诊状态已更新。')) : '—']);
+    patients = panel(`${campusName(campus)} · 预约患者名单`, table(['患者姓名', '挂号单号', '预约时间', '挂号状态', '操作'], patientRows), button('关闭名单', async () => { state.schedule = null; await render(); }, 'secondary'));
   }
-  return headline('我的排班', `${campusName(session.user.campus_id)} · 查看出诊安排与患者预约。`, button('刷新', render, 'secondary')) + panel('出诊排班', table(['开诊时间', '结束时间', '放号状态', '已预约 / 总号源', '操作'], rows)) + patients;
+  return headline('我的排班', '查看本人各院区的出诊安排与患者预约。', button('刷新', render, 'secondary')) + panel('出诊排班', table(['出诊院区', '开诊时间', '结束时间', '放号状态', '已预约 / 总号源', '操作'], rows)) + patients;
 }
 
 async function departmentsPage() {
@@ -245,12 +246,43 @@ async function doctorsPage() {
     item ? field('name', '医生姓名', 'text', item.name, [], 'maxlength="80"') : field('user_id', '医生账号编号', 'text', '', [], 'maxlength="32"'),
     field('department_id', '所属科室', 'select', item?.department_id, choices), field('title', '职称', 'text', item?.title || '', [], 'maxlength="50"')
   ].join('') + (!item ? '<p class="dialog-text">使用总管理员开通医生账号后返回的账号编号。</p>' : ''), (data) => mutate(item ? `/admin/doctors/${item.doctor_id}` : '/admin/doctors', item ? 'PATCH' : 'POST', data, '医生档案已保存。'));
-  return headline('医生管理', `${campusName(session.user.campus_id)} · 新建和维护医生档案。`, button('新增医生', () => edit())) + panel('医生列表', table(['医生姓名', '科室', '职称', '操作'], items.map((item) => [escape(item.name), escape(departments.find((department) => department.department_id === item.department_id)?.name), escape(item.title), button('编辑', () => edit(item), 'secondary')])));
+  return headline('医生管理', `${campusName(session.user.campus_id)} · 新建和维护医生档案。`, button('新增医生', () => edit())) + panel('医生列表', table(['医生姓名', '科室', '职称', '出诊状态', '操作'], items.map((item) => [escape(item.name), escape(departments.find((department) => department.department_id === item.department_id)?.name), escape(item.title), item.active ? '<span class="badge">在院出诊</span>' : '<span class="badge closed">已调出</span>', item.active ? button('编辑', () => edit(item), 'secondary') : '—'])));
+}
+
+async function allDoctorsPage() {
+  const [{ items }, ...departmentResults] = await Promise.all([api('/admin/all-doctors'), ...state.campuses.map((campus) => api(`/campuses/${campus.campus_id}/departments`))]);
+  const departments = state.campuses.flatMap((campus, index) => departmentResults[index].items.map((department) => ({ ...department, campus: campus.campus_id })));
+  function editProfile(item, profile) {
+    openDialog('统一维护医生档案', field('name', '医生姓名', 'text', profile.name, [], 'maxlength="80"') + field('title', '职称', 'text', profile.title, [], 'maxlength="50"'), (data) => mutate(`/admin/all-doctors/${item.user_id}/profile`, 'PATCH', data, '医生档案已同步至全部相关院区。'));
+  }
+  function assign(item, move = false) {
+    const active = item.assignments.filter((assignment) => assignment.active);
+    const destinations = departments.filter((department) => move || !active.some((assignment) => assignment.campus_id === department.campus));
+    const fields = (move ? field('source_campus_id', '调出院区', 'select', '', active.map((assignment) => [assignment.campus_id, campusName(assignment.campus_id)])) : '') +
+      field('target', move ? '调入院区及科室' : '新增出诊院区及科室', 'select', '', destinations.map((department) => [`${department.campus}:${department.department_id}`, `${campusName(department.campus)} / ${department.name}`]));
+    openDialog(move ? '办理医生调动' : '增加跨院区出诊', fields + (move ? '<p class="dialog-text">调动前须处理完原院区未完成的挂号。历史记录将保留。</p>' : ''), (data) => {
+      const [campus, department] = data.target.split(':');
+      const payload = { campus_id: Number(campus), department_id: department };
+      if (move) payload.source_campus_id = Number(data.source_campus_id);
+      return mutate(`/admin/all-doctors/${item.user_id}/assignments`, 'POST', payload, move ? '医生调动已完成。' : '已增加跨院区出诊。');
+    });
+  }
+  const rows = items.map((item) => {
+    const active = item.assignments.filter((assignment) => assignment.active);
+    const profile = active.find((assignment) => assignment.campus_id === item.campus_id) || active[0] || item.assignments[0];
+    const assignments = item.assignments.map((assignment) => {
+      const department = departments.find((entry) => entry.campus === assignment.campus_id && entry.department_id === assignment.department_id);
+      return `<div>${escape(campusName(assignment.campus_id))} · ${escape(department?.name || '未分科室')} ${assignment.active ? '' : '<small class="muted">（已调出）</small>'}</div>`;
+    }).join('') || '<span class="muted">待建立档案</span>';
+    return [`<strong>${escape(profile?.name || item.display_name)}</strong><small class="utility">${escape(item.username)}</small>`, escape(profile?.title || '—'), escape(campusName(item.campus_id)), assignments,
+      profile && active.length ? `<div class="actions">${button('修改职称和姓名', () => editProfile(item, profile), 'secondary')}${button('增加出诊院区', () => assign(item), '', active.length >= state.campuses.length)}${button('办理调动', () => assign(item, true), 'secondary')}</div>` : '—'];
+  });
+  return headline('全院医生管理', '查看各院区医生档案，并统一维护职称、跨院区出诊及调动。', button('刷新', render, 'secondary')) + panel('全院医生名录', table(['医生 / 账号', '职称', '主执业院区', '出诊院区及科室', '操作'], rows));
 }
 
 async function adminSchedulesPage() {
   const [{ items }, { items: doctors }] = await Promise.all([api('/admin/schedules'), api('/admin/doctors')]);
-  const choices = doctors.map((item) => [item.doctor_id, item.name]);
+  const choices = doctors.filter((item) => item.active).map((item) => [item.doctor_id, item.name]);
   const edit = (item) => {
     const dateFields = !item || item.state === 'draft';
     const fields = [
@@ -265,7 +297,7 @@ async function adminSchedulesPage() {
     });
   };
   const rows = items.map((item) => [escape(doctors.find((doctor) => doctor.doctor_id === item.doctor_id)?.name || item.doctor_id), formatDate(item.starts_at), formatDate(item.ends_at), `${escape(item.remaining)} / ${escape(item.capacity)}`, badge(item.state), `<div class="actions">${item.state !== 'closed' && new Date(item.starts_at) > new Date() ? button('调整', () => edit(item), 'secondary') : ''}${item.state === 'draft' && new Date(item.starts_at) > new Date() ? button('发布', () => mutate(`/admin/schedules/${item.schedule_id}`, 'PATCH', { state: 'open' }, '已发布号源。')) : ''}${item.state === 'open' ? button('停号', () => confirmAction('停止放号', '停止后该排班将不再接受新预约。', () => mutate(`/admin/schedules/${item.schedule_id}`, 'PATCH', { state: 'closed' }, '已停止放号。')), 'danger') : ''}</div>`]);
-  return headline('排班与号源', `${campusName(session.user.campus_id)} · 创建、发布与维护门诊排班。`, button('新建排班', () => edit(), '', !doctors.length)) + panel('排班列表', table(['医生', '开诊时间', '结束时间', '剩余 / 总号源', '状态', '操作'], rows));
+  return headline('排班与号源', `${campusName(session.user.campus_id)} · 创建、发布与维护门诊排班。`, button('新建排班', () => edit(), '', !choices.length)) + panel('排班列表', table(['医生', '开诊时间', '结束时间', '剩余 / 总号源', '状态', '操作'], rows));
 }
 
 async function statisticsPage() {
@@ -286,7 +318,7 @@ function accountsPage() {
   return headline('开通后台账号', '为医生与院区管理员分配账号和所属院区。', button('开通账号', openAccount)) + panel('角色权限', table(['角色', '权限范围'], [['医生', '本人排班、患者预约名单与接诊状态'], ['院区管理员', '所属院区的科室、医生、排班、号源及挂号记录']]));
 }
 
-const pages = { home: homePage, 'staff-login': staffLoginPage, booking: bookingPage, history: () => ordersPage(), doctor: doctorPage, 'admin-schedules': adminSchedulesPage, departments: departmentsPage, doctors: doctorsPage, 'admin-orders': () => ordersPage(true), statistics: statisticsPage, accounts: accountsPage };
+const pages = { home: homePage, 'staff-login': staffLoginPage, booking: bookingPage, history: () => ordersPage(), doctor: doctorPage, 'admin-schedules': adminSchedulesPage, departments: departmentsPage, doctors: doctorsPage, 'admin-orders': () => ordersPage(true), statistics: statisticsPage, 'all-doctors': allDoctorsPage, accounts: accountsPage };
 
 async function render() {
   const generation = ++state.generation;

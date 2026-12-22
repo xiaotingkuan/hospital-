@@ -41,6 +41,7 @@ services:
       JVM_OPTS: -Xms128m -Xmx384m -XX:ActiveProcessorCount=2 -XX:MaxDirectMemorySize=128m
     volumes:
       - ./proxy/server-conf:/opt/shardingsphere-proxy/conf:ro
+      - proxy-logs:/opt/shardingsphere-proxy/logs
     depends_on:
       mysql-central:
         condition: service_healthy
@@ -61,5 +62,6 @@ services:
       - proxy
 
 volumes:
+  proxy-logs:
   central-data:
   north-data:
