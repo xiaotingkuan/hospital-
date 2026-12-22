@@ -327,8 +327,19 @@ def create_app():
     @app.get("/admin/statistics")
     @authenticate("super_admin")
     def statistics():
-        counts = rows("SELECT campus_id, status, COUNT(*) AS total FROM appointment GROUP BY campus_id, status")
-        return {"items": counts}
+        period = request.args.get("period", "all")
+        today = datetime.now(CAMPUS_TIMEZONE).date()
+        if period == "all":
+            counts = rows("SELECT campus_id, status, COUNT(*) AS total FROM appointment GROUP BY campus_id, status")
+            return {"items": counts, "period": period}
+        if period not in ("today", "last7"):
+            abort(400, "统计范围须为今日、近7天或全部")
+        first_day = today if period == "today" else today - timedelta(days=6)
+        start = datetime.combine(first_day, time.min, CAMPUS_TIMEZONE).astimezone(timezone.utc).replace(tzinfo=None)
+        end = datetime.combine(today + timedelta(days=1), time.min, CAMPUS_TIMEZONE).astimezone(timezone.utc).replace(tzinfo=None)
+        counts = rows("""SELECT campus_id, status, COUNT(*) AS total FROM appointment
+                         WHERE created_at>=%s AND created_at<%s GROUP BY campus_id, status""", start, end)
+        return {"items": counts, "period": period, "date_from": first_day.isoformat(), "date_to": today.isoformat()}
 
     def doctor_assignments(user_id, active_only=False):
         return rows(

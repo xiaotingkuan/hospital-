@@ -20,7 +20,7 @@ const currentPortal = portals[portal];
 
 let session = null;
 try { session = JSON.parse(sessionStorage.getItem('hospital-session')); } catch { sessionStorage.removeItem('hospital-session'); }
-const state = { page: '', campuses: [], campus: null, department: '', date: '', schedule: null, generation: 0 };
+const state = { page: '', campuses: [], campus: null, department: '', date: '', schedule: null, statisticsPeriod: 'last7', generation: 0 };
 let dialogAction = null;
 let actions = new Map();
 let actionId = 0;
@@ -301,10 +301,25 @@ async function adminSchedulesPage() {
 }
 
 async function statisticsPage() {
-  const { items } = await api('/admin/statistics');
-  const total = items.reduce((sum, item) => sum + Number(item.total), 0);
-  const cards = [['接入院区', state.campuses.length], ['累计挂号', total], ['已完成', items.filter((item) => item.status === 'completed').reduce((sum, item) => sum + Number(item.total), 0)], ['已退号', items.filter((item) => item.status === 'cancelled').reduce((sum, item) => sum + Number(item.total), 0)]];
-  return headline('院区统计', '查看多院区实时挂号汇总。', button('刷新', render, 'secondary')) + `<div class="stat-grid">${cards.map(([label, count]) => `<div class="stat"><span class="muted">${escape(label)}</span><strong>${escape(count)}</strong></div>`).join('')}</div>` + panel('各院区挂号状态', table(['院区', '挂号状态', '数量'], items.map((item) => [escape(campusName(item.campus_id)), badge(item.status), escape(item.total)])));
+  const period = state.statisticsPeriod;
+  const result = await api(`/admin/statistics?period=${period}`);
+  const { items } = result;
+  const statusKeys = ['booked', 'visiting', 'completed', 'cancelled'];
+  const counts = (records) => statusKeys.map((key) => records.filter((item) => item.status === key).reduce((sum, item) => sum + Number(item.total), 0));
+  const totals = counts(items);
+  const sum = (values) => values.reduce((total, value) => total + value, 0);
+  const periodNames = { today: '今日', last7: '近7天', all: '全部' };
+  const range = result.date_from ? `${result.date_from} 至 ${result.date_to}` : '全部历史记录';
+  const cards = [['挂号总量', sum(totals)], ['待接诊', totals[0]], ['已完成', totals[2]], ['已退号', totals[3]]];
+  const filters = `<div class="actions">${Object.entries(periodNames).map(([key, label]) => button(label, async () => { state.statisticsPeriod = key; await render(); }, period === key ? '' : 'secondary')).join('')}</div>`;
+  const campusRows = state.campuses.map((campus) => {
+    const values = counts(items.filter((item) => item.campus_id === campus.campus_id));
+    return [`<strong>${escape(campus.name)}</strong>`, `<strong>${sum(values)}</strong>`, ...values.map(escape)];
+  });
+  const totalRow = ['<strong>全院合计</strong>', `<strong>${sum(totals)}</strong>`, ...totals.map((value) => `<strong>${value}</strong>`)];
+  return headline('院区挂号统计', `按挂号创建日期统计（北京时间） · ${range}，包含退号记录。`, filters) +
+    `<div class="stat-grid">${cards.map(([label, count]) => `<div class="stat"><span class="muted">${escape(label)}</span><strong>${escape(count)}</strong></div>`).join('')}</div>` +
+    panel(`${periodNames[period]}各院区挂号汇总`, table(['院区', '挂号总量', '待接诊', '接诊中', '已完成', '已退号'], [...campusRows, totalRow]), button('刷新', render, 'secondary'));
 }
 
 function accountsPage() {
